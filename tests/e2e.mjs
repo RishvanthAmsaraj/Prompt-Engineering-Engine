@@ -18,7 +18,8 @@
 
 const CDP = 'http://127.0.0.1:9333';
 const EXT_PATH = '/Users/rishvanthamsaraj/Projects/PromptForge/extension';
-const HOST = 'http://127.0.0.1:9334/';
+const PORT = process.env.PF_PORT || 9334;
+const HOST = `http://127.0.0.1:${PORT}/`;
 
 const results = [];
 const record = (name, pass, detail = '') => {
@@ -62,7 +63,7 @@ async function main() {
   await sleep(3500);
 
   const targets = await (await fetch(`${CDP}/json/list`)).json();
-  const page = targets.find((t) => t.type === 'page' && (t.url || '').includes('9334'));
+  const page = targets.find((t) => t.type === 'page' && (t.url || '').includes(String(PORT)));
   if (!page) {
     record('host page opens', false);
     return finish();
