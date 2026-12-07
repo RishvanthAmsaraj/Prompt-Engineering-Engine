@@ -232,6 +232,20 @@ export function contentTokens(text) {
     // correct rewrite that removed it.
     ...FILLER_SOUNDS,
     ...FILLER_PHRASES.flatMap((p) => p.toLowerCase().split(/\s+/)),
+    // Words that carry no requirement on their own. Found by running the live
+    // model path: a correct compression of "it needs rate limiting too" dropped
+    // "needs" and "too", and the guard rejected the whole rewrite for it.
+    // Inflections matter: "need" was already listed, "needs" was not.
+    ...[
+      'needs', 'needed', 'needing', 'wants', 'wanted', 'wanting',
+      'too', 'also', 'very', 'really', 'quite', 'pretty', 'fairly',
+      'extremely', 'definitely', 'certainly', 'probably', 'maybe', 'perhaps',
+      'seems', 'seem', 'looks', 'look', 'works', 'work', 'working',
+      'doing', 'making', 'getting', 'putting', 'taking', 'having',
+      'thing', 'things', 'way', 'ways', 'stuff', 'something', 'anything',
+      'everything', 'someone', 'anyone', 'there', 'here', 'now', 'then',
+      'still', 'already', 'always', 'often', 'sometimes',
+    ],
   ]);
 
   const tokens = new Set();

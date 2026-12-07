@@ -312,15 +312,32 @@ async function runCompile() {
   if (!res.ok) {
     setMeta(`${res.error} Showing the filler-stripped version instead.`, 'warn');
   } else if (!res.verified) {
-    // Being explicit matters: a silent fallback looks like a bug.
-    setMeta(`Model rewrite rejected (${res.guardNote}). Used the safe version.`, 'warn');
+    // Being explicit matters: a silent fallback looks like a bug. Naming the
+    // lost tokens matters too: a count alone tells the user nothing about
+    // whether a real requirement was dropped or the guard was over-strict.
+    const lost = (res.guardDetail?.dropped || []).slice(0, 6);
+    const invented = (res.guardDetail?.invented || []).slice(0, 6);
+    const parts = [];
+    if (lost.length) parts.push(`dropped: ${lost.join(', ')}`);
+    if (invented.length) parts.push(`invented: ${invented.join(', ')}`);
+    const why = parts.length ? parts.join('; ') : res.guardNote;
+    setMeta(`Model rewrite rejected (${why}). Used the safe version.`, 'warn');
   } else {
     const saved = res.tokens.before - res.tokens.after;
     const pct = res.tokens.before ? Math.round((saved / res.tokens.before) * 100) : 0;
-    setMeta(
-      saved > 0 ? `${res.tokens.before} -> ${res.tokens.after} tokens (-${pct}%)` : 'Already tight, kept as is.',
-      saved > 0 ? 'ok' : ''
-    );
+    const unchanged = text === raw;
+    if (unchanged) {
+      setMeta('Already tight, kept as is.');
+    } else if (saved > 0) {
+      setMeta(`${res.tokens.before} -> ${res.tokens.after} tokens (-${pct}%)`, 'ok');
+    } else {
+      // Structure costs tokens. Saying "kept as is" here would be false: the
+      // text was rewritten, it just did not shrink.
+      setMeta(
+        `Structured for ${res.profile}: ${res.tokens.before} -> ${res.tokens.after} tokens (+${Math.abs(pct)}%)`,
+        ''
+      );
+    }
   }
 
   // Replace in place. Same code path as restore, so undo cannot diverge.

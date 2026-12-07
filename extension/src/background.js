@@ -119,6 +119,11 @@ async function compile(msg) {
     verified: selected.verified,
     // Surface why a rewrite was rejected; silent fallback would look like a bug.
     guardNote: selected.verified ? '' : selected.detail.reason,
+    // Name the actual tokens. A count alone is not actionable: the user cannot
+    // tell whether a requirement was lost or the guard is over-strict.
+    guardDetail: selected.verified
+      ? { dropped: [], invented: [] }
+      : { dropped: selected.detail.dropped, invented: selected.detail.invented },
     profile: profile.label,
     mode,
     provider: provider.label,

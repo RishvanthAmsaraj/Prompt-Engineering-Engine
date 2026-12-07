@@ -165,6 +165,48 @@ test('allows structural vocabulary to be added', () => {
   assert.ok(r.ok, `structural headings must be allowed, got: ${r.reason} ${JSON.stringify(r)}`);
 });
 
+test('accepts a compression that drops non-requirement words', () => {
+  // Found by the live model run: a correct rewrite of "it needs rate limiting
+  // too" dropped "needs" and "too", and the guard rejected the whole thing.
+  // Those words carry no requirement, so the rewrite must be accepted.
+  const pruned = 'build a login page and it needs rate limiting too';
+  const out = '## Task\nBuild a login page.\n\n## Constraints\n- Rate limiting required.';
+  const r = verifyRewrite(pruned, out);
+  assert.ok(r.ok, `must accept a valid compression, got: ${r.reason} ${JSON.stringify(r)}`);
+});
+
+test('still rejects dropping a real requirement', () => {
+  // The loosening above must not weaken the core guarantee.
+  const pruned = 'build a login page with rate limiting and audit logging';
+  const out = '## Task\nBuild a login page with rate limiting.';
+  const r = verifyRewrite(pruned, out);
+  assert.ok(!r.ok, 'dropping "audit logging" must still be rejected');
+  assert.ok(r.dropped.some((t) => t.includes('audit')), `got ${r.dropped}`);
+});
+
+test('still rejects dropping a negation', () => {
+  const pruned = 'build a login page and do not use external libraries';
+  const out = '## Task\nBuild a login page using external libraries.';
+  const r = verifyRewrite(pruned, out);
+  assert.ok(!r.ok, 'flipping a prohibition must be rejected');
+});
+
+test('accepts a hyphenated compound the model joined', () => {
+  // Found by the live model run: it wrote "rate-limiting" where the input had
+  // "rate limiting", and the guard flagged "-limiting" as an invented CLI flag.
+  const pruned = 'build a login page and it needs rate limiting';
+  const out = '## Task\nBuild a login page with rate-limiting.';
+  const r = verifyRewrite(pruned, out);
+  assert.ok(r.ok, `hyphenation is not invention, got: ${r.reason} ${JSON.stringify(r)}`);
+});
+
+test('still rejects a genuinely invented CLI flag', () => {
+  const pruned = 'build a login page';
+  const out = 'Build a login page. Run it with --strict.';
+  const r = verifyRewrite(pruned, out);
+  assert.ok(!r.ok, 'an invented flag must still be rejected');
+});
+
 test('rejects empty output', () => {
   assert.equal(verifyRewrite('build a page', '').ok, false);
   assert.equal(verifyRewrite('build a page', '   ').ok, false);

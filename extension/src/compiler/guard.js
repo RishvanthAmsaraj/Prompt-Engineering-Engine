@@ -48,7 +48,10 @@ const SPECIFIC_PATTERNS = [
   /https?:\/\/\S+/g, // URLs
   /\bv?\d+\.\d+(?:\.\d+)?(?:-[\w.]+)?\b/g, // versions
   /(?:^|[\s(])(?:\.{0,2}\/)?[\w.-]+\/[\w./-]+/g, // paths
-  /--?[a-zA-Z][\w-]*/g, // CLI flags
+  // CLI flags. The lookbehind is load-bearing: without it "rate-limiting"
+  // matched as the flag "-limiting", and a correct rewrite was rejected for
+  // inventing it. A flag must start a token, not continue one.
+  /(?<![\w-])--?[a-zA-Z][\w-]*/g,
   /\b\d{2,}\b/g, // multi-digit numbers
 ];
 
