@@ -46,6 +46,29 @@ there and enforces it mechanically:
 
 The worst case is a less polished prompt, never a wrong one.
 
+## Surfaces
+
+One compiler, two front ends.
+
+| Surface | Reaches | Mechanism |
+| --- | --- | --- |
+| **Chrome extension** | Web apps, browser IDEs | Content script + shadow DOM |
+| **Desktop CLI** (`pfc`) | Electron apps, terminals, native editors | Clipboard + hotkey |
+
+The desktop side exists because a browser extension cannot touch a native app.
+Hermes desktop, Claude Code, VS Code, Slack, a terminal: the CLI reads the
+clipboard, compiles, and writes it back, so **select → hotkey → paste** works
+everywhere on macOS, Windows, and Linux.
+
+```bash
+pfc                    # compile the clipboard, write it back
+pfc --local            # filler strip only: no model call, no network
+pfc --stdin < in > out # pipes and scripts
+pfc --serve            # local daemon for hotkey wrappers and editor plugins
+```
+
+See `docs/DESKTOP.md` for hotkey setup on each OS.
+
 ## Architecture
 
 ```
@@ -55,7 +78,7 @@ extension/
     background.js            service worker: the ONLY place with the API key
     options.html / .js       provider, key, defaults
     popup.html / .js         setup check
-    compiler/
+    compiler/                <- shared with the desktop CLI
       prune.js               deterministic filler removal (local, free, safe)
       profiles.js            per-target formatting rules (data, not branches)
       compile.js             system-prompt builder + mode rules
@@ -65,7 +88,18 @@ extension/
       adapters.js            textarea, contenteditable, ProseMirror, Slate
       content.js             floating pill + popover (shadow DOM)
   dist/content.js            bundled content script (build output)
+
+desktop/
+  cli.mjs                    `pfc` command
+  server.mjs                 local HTTP daemon (127.0.0.1 only)
+  clipboard.mjs              pbcopy / PowerShell / wl-clipboard / xclip
+  config.mjs                 env keys + ~/.config/promptforge/config.json
+  compile.mjs                same pipeline as the extension
 ```
+
+The compiler lives under `extension/src/compiler/` and the desktop imports it
+directly. There is one implementation, so the guard's guarantees cannot drift
+between the browser and the desktop.
 
 ### Why the content script is bundled
 
@@ -107,6 +141,8 @@ npm run build
 
 Then open the extension's options and add an API key. Without a key the
 filler-stripping step still works, and the UI tells you so.
+
+For the desktop CLI and hotkey binding, see `docs/DESKTOP.md`.
 
 ## Tests
 
