@@ -220,25 +220,40 @@ function ensureUi() {
  */
 function findSendButton(el) {
   if (!el) return null;
-  const box = el.getBoundingClientRect();
-  const scope = el.closest('form, [class*="composer"], [class*="input"], [class*="chat"]') || el.parentElement || document.body;
 
-  // 1. Explicit submit semantics.
-  const explicit = scope.querySelector('button[type="submit"], [data-testid*="send" i], [aria-label*="send" i], [aria-label*="submit" i]');
+  // 1. Explicit submit semantics anywhere on the page. Gemini's send button
+  //    only gains an aria-label once it is active, so this alone is not enough.
+  const explicit = document.querySelector(
+    'button[type="submit"], [data-testid*="send" i], [aria-label*="send" i], [aria-label*="submit" i]'
+  );
   if (explicit && isVisible(explicit)) return explicit;
 
-  // 2. Any button overlapping the composer's box, right-most first: the send
-  //    button is reliably at the right edge of the row.
+  // 2. A small round icon button near the composer, right-most wins. The send
+  //    button is reliably the last control in the row. Anchored to the
+  //    composer's own box so an unrelated button elsewhere on the page (a
+  //    share icon, a settings gear) cannot win.
+  const box = el.getBoundingClientRect();
   const candidates = [...document.querySelectorAll('button, [role="button"]')].filter((b) => {
     if (!isVisible(b)) return false;
     const r = b.getBoundingClientRect();
-    if (r.width > 80 || r.height > 80) return false; // not a small icon button
-    const overlapsX = r.left >= box.left - 40 && r.right <= box.right + 40;
-    const overlapsY = r.bottom <= box.bottom + 12 && r.top >= box.top - 12;
-    return overlapsX && overlapsY;
+    if (r.width > 72 || r.height > 72) return false; // not a small icon button
+    const nearX = r.right <= box.right + 120 && r.left >= box.left - 120;
+    const nearY = r.top >= box.top - 80 && r.bottom <= box.bottom + 80;
+    return nearX && nearY;
   });
   if (!candidates.length) return null;
-  return candidates.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right)[0];
+
+  // Prefer one whose markup hints at sending, then the right-most.
+  const hinted = candidates.filter((b) =>
+    /send|submit|arrow|up/i.test(
+      (b.getAttribute('aria-label') || '') +
+        (b.getAttribute('data-testid') || '') +
+        (b.className || '') +
+        (b.innerHTML || '').slice(0, 200)
+    )
+  );
+  const pool = hinted.length ? hinted : candidates;
+  return pool.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right)[0];
 }
 
 function isVisible(node) {
@@ -259,17 +274,22 @@ function isVisible(node) {
  */
 function composerBox(el, send) {
   if (!el) return null;
-  if (!send) return el.getBoundingClientRect();
+  const own = el.getBoundingClientRect();
+
   let node = el.parentElement;
+  let best = null;
   for (let i = 0; i < 8 && node && node !== document.body; i++) {
-    if (node.contains(send)) {
-      const r = node.getBoundingClientRect();
-      // Ignore a full-page wrapper: the composer box is not the viewport.
-      if (r.height < window.innerHeight * 0.9) return r;
+    const r = node.getBoundingClientRect();
+    // A composer container is wider than the text field and not the viewport.
+    const isContainer =
+      r.width >= own.width && r.height < window.innerHeight * 0.7 && r.height >= own.height;
+    if (send ? node.contains(send) : isContainer) {
+      if (!best || r.width < best.width) best = r; // smallest fitting ancestor
+      if (send) break;
     }
     node = node.parentElement;
   }
-  return el.getBoundingClientRect();
+  return best || own;
 }
 
 function position() {
@@ -544,19 +564,44 @@ document.addEventListener('keyup', onChange, true);
 window.addEventListener('scroll', onChange, { passive: true, capture: true });
 window.addEventListener('resize', onChange, { passive: true });
 
-// Scan once on load. Without this the pill only appears after the user types,
+// Scan once on load. Without this the orb only appears after the user types,
 // so a composer that already holds text (a restored draft, a prefilled reply)
 // shows nothing until the first keystroke.
 refreshPill();
 
-// A late-loading SPA may mount its composer after document_idle, so re-check
-// briefly. Cheap: findComposer is a bounded query, and it stops as soon as it
-// finds a target or the window closes.
-let earlyScans = 0;
-const earlyTimer = setInterval(() => {
-  earlyScans += 1;
-  if (currentTarget() || earlyScans >= 10) {
-    clearInterval(earlyTimer);
-    if (state.el) refreshPill();
+// Watch for composers that mount later. A fixed poll window was wrong: Gemini
+// mounted its composer after the window expired, so the orb never appeared at
+// all. A MutationObserver sees the node the moment it is inserted, and stays
+// cheap because the callback is debounced to one animation frame.
+let mutPending = false;
+const observer = new MutationObserver(() => {
+  if (mutPending) return;
+  mutPending = true;
+  requestAnimationFrame(() => {
+    mutPending = false;
+    refreshPill();
+  });
+});
+
+try {
+  observer.observe(document.documentElement, {
+    childList: true,
+    subtree: true,
+    // Attribute changes matter: a composer often becomes visible or enabled
+    // after mount, and Quill flips a "blank" class as text arrives.
+    attributes: true,
+    attributeFilter: ['class', 'contenteditable', 'aria-hidden', 'disabled', 'style'],
+  });
+} catch {
+  // A detached document (rare) cannot be observed; the event listeners below
+  // still cover typing and focus.
+}
+
+// A slow safety net for hosts that mutate without triggering the observer
+// (shadow-root-only rendering). Cheap, and it stops once a target is found.
+const safety = setInterval(() => {
+  if (currentTarget()) {
+    clearInterval(safety);
+    refreshPill();
   }
-}, 700);
+}, 2000);
