@@ -110,7 +110,12 @@ export const PROVIDERS = {
   minimax: {
     id: 'minimax',
     label: 'MiniMax',
-    defaultModel: 'MiniMax-M4',
+    // Deliberately the fast model, not M4. Prompt compilation is mechanical
+    // structuring, and M4 reasons internally for long enough to exhaust its
+    // output budget and return empty content (finish_reason "length",
+    // reasoning_content populated). M3.1-Flash returns structured output in
+    // about 10 seconds.
+    defaultModel: 'MiniMax-M3.1-Flash',
     endpoint: 'https://api.minimax.io/v1/chat/completions',
     keyHint: 'MiniMax API key',
     shape: openaiShape('https://api.minimax.io/v1/chat/completions'),
@@ -172,7 +177,9 @@ export async function callProvider({
   model,
   endpointOverride,
   request,
-  timeoutMs = 45000,
+  // Reasoning models think before they answer; 45s cut them off mid-thought.
+  timeoutMs = 90000,
+  retried = false,
 }) {
   const provider = getProvider(providerId);
   const useModel = model || provider.defaultModel;
@@ -240,8 +247,21 @@ export async function callProvider({
   }
 
   const text = provider.extract(json);
-  if (!text.trim()) {
-    throw new ProviderError(`${provider.label} returned an empty completion.`);
+  if (text.trim()) return text.trim();
+
+  // An empty completion with reasoning_content means a reasoning model spent
+  // the whole budget thinking. Observed on MiniMax-M4: finish_reason "length",
+  // content "", reasoning_content populated. Retry once with a much larger
+  // budget rather than reporting a failure the user cannot act on.
+  const reasoned = json?.choices?.[0]?.message?.reasoning_content;
+  if (reasoned && !retried) {
+    const bigger = { ...request, maxOutputTokens: Math.min((request.maxOutputTokens || 1000) * 4, 8000) };
+    return callProvider({ ...arguments[0], request: bigger, retried: true });
   }
-  return text.trim();
+
+  throw new ProviderError(
+    reasoned
+      ? `${provider.label} ran out of room while reasoning. Try a shorter input or speed mode.`
+      : `${provider.label} returned an empty completion.`
+  );
 }

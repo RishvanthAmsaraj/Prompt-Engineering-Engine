@@ -237,6 +237,15 @@ export function contentTokens(text) {
     // "needs" and "too", and the guard rejected the whole rewrite for it.
     // Inflections matter: "need" was already listed, "needs" was not.
     ...[
+      // Generic action verbs. "build a login page" and "create a login page"
+      // state the same requirement; the requirement is the login page. Without
+      // these the guard measured wording rather than requirements and rejected
+      // correct rewrites.
+      'build', 'builds', 'building', 'built', 'create', 'creates', 'creating',
+      'created', 'make', 'makes', 'making', 'made', 'add', 'adds', 'adding',
+      'added', 'write', 'writes', 'writing', 'wrote', 'implement', 'implements',
+      'implementing', 'implemented', 'develop', 'develops', 'developing',
+      'produce', 'produces', 'producing', 'generate', 'generates', 'generating',
       'needs', 'needed', 'needing', 'wants', 'wanted', 'wanting',
       'too', 'also', 'very', 'really', 'quite', 'pretty', 'fairly',
       'extremely', 'definitely', 'certainly', 'probably', 'maybe', 'perhaps',

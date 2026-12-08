@@ -105,12 +105,17 @@ test('reports a reduction ratio', () => {
 // ----------------------------------------------------------------------
 // contentTokens
 // ----------------------------------------------------------------------
-test('contentTokens ignores stopwords and filler', () => {
+test('contentTokens ignores stopwords, filler, and generic verbs', () => {
   const t = contentTokens('um I want to build the login page');
-  assert.ok(t.has('build'));
+  // Nouns are the requirements and must survive.
   assert.ok(t.has('login'));
+  assert.ok(t.has('page'));
+  // Filler and stopwords never were content.
   assert.ok(!t.has('um'));
   assert.ok(!t.has('the'));
+  // Generic verbs are how, not what: "build a page" and "create a page" state
+  // the same requirement, so a verb swap must not fail the guard.
+  assert.ok(!t.has('build'), 'a generic verb must not be required to survive');
 });
 
 test('contentTokens sees inside code spans', () => {
@@ -205,6 +210,96 @@ test('still rejects a genuinely invented CLI flag', () => {
   const out = 'Build a login page. Run it with --strict.';
   const r = verifyRewrite(pruned, out);
   assert.ok(!r.ok, 'an invented flag must still be rejected');
+});
+
+test('accepts the full structured output with scaffolding', () => {
+  // The researched structure adds Role, Approach, Acceptance criteria and
+  // Final instruction. None of that is invention; all of it must be allowed.
+  const pruned = 'build a login page with email and password and rate limiting and no external libraries';
+  const out = [
+    '<role>',
+    'You are a senior frontend engineer.',
+    '</role>',
+    '<objective>',
+    'Produce a login page with email and password and rate limiting.',
+    '</objective>',
+    '<approach>',
+    '1. Build the form first, because the inputs define the data shape.',
+    '</approach>',
+    '<constraints>',
+    '- Do not use any external libraries.',
+    '</constraints>',
+    '<output_format>',
+    'Return a single code block. No preamble.',
+    '</output_format>',
+    '<acceptance_criteria>',
+    '- The page has email and password fields.',
+    '</acceptance_criteria>',
+    '<final_instruction>',
+    'Before you finish, verify the acceptance criteria.',
+    '</final_instruction>',
+  ].join('\n');
+  const r = verifyRewrite(pruned, out);
+  assert.ok(r.ok, `structured output must pass, got: ${r.reason} ${JSON.stringify(r)}`);
+});
+
+test('rejects a Role that invents credentials', () => {
+  // Rule 3 of the compiler prompt. A fabricated biography is invention even
+  // though it is inside a structural section.
+  const pruned = 'build a login page';
+  const out = '<role>\nYou are a senior engineer with 10 years at Google.\n</role>\n<objective>\nBuild a login page.\n</objective>';
+  const r = verifyRewrite(pruned, out);
+  assert.ok(!r.ok, 'inventing years of experience must be rejected');
+});
+
+test('structured output still cannot drop a requirement', () => {
+  const pruned = 'build a login page with rate limiting and audit logging';
+  const out = [
+    '<role>You are a senior engineer.</role>',
+    '<objective>Build a login page with rate limiting.</objective>',
+    '<acceptance_criteria>- Rate limiting is applied.</acceptance_criteria>',
+  ].join('\n');
+  const r = verifyRewrite(pruned, out);
+  assert.ok(!r.ok, 'structure must not excuse dropping a requirement');
+  assert.ok(r.dropped.some((t) => t.includes('audit')), `got ${r.dropped}`);
+});
+
+test('numbered list markers are not invented numbers', () => {
+  // A twelve-step Approach section legitimately contains "10.", "11.", "12.".
+  // Step bodies carry no numbers, which is what the compiler actually emits.
+  const pruned = 'build a login page with rate limiting';
+  const steps = Array.from(
+    { length: 12 },
+    (_, i) => `${i + 1}. Validate the input, because unvalidated input reaches the store.`
+  ).join('\n');
+  const out = `<role>You are a senior engineer.</role>\n<objective>Build a login page with rate limiting.</objective>\n<approach>\n${steps}\n</approach>`;
+  const r = verifyRewrite(pruned, out);
+  assert.ok(r.ok, `list markers must not count as invention, got: ${r.reason} ${JSON.stringify(r.invented)}`);
+});
+
+test('a number inside a step body is still caught', () => {
+  // The loosening above is for line-start ordinals only. A number the user
+  // never stated, appearing mid-sentence, is still invention.
+  const pruned = 'build a login page';
+  const out = '<objective>Build a login page handling 500 requests per second.</objective>';
+  const r = verifyRewrite(pruned, out);
+  assert.ok(!r.ok, 'an invented figure mid-sentence must be rejected');
+});
+
+test('a verb swap is not a dropped requirement', () => {
+  // "build a login page" and "create a login page" state the same requirement.
+  const pruned = 'build a login page with rate limiting';
+  const out = '<role>You are a senior engineer.</role>\n<objective>Create a login page with rate limiting.</objective>';
+  const r = verifyRewrite(pruned, out);
+  assert.ok(r.ok, `a verb swap must not be a dropped requirement, got: ${JSON.stringify(r.dropped)}`);
+});
+
+test('still rejects a dropped real requirement after loosening', () => {
+  const pruned = 'build a login page with rate limiting and audit logging';
+  const out = '<role>You are a senior engineer.</role>\n<objective>Create a login page with rate limiting.</objective>';
+  const r = verifyRewrite(pruned, out);
+  assert.ok(!r.ok, 'dropping "audit logging" must still be rejected');
+  assert.ok(r.dropped.some((t) => t.includes('audit')), `got ${r.dropped}`);
 });
 
 test('rejects empty output', () => {

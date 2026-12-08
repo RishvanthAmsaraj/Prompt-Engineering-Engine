@@ -22,8 +22,26 @@
 
 import { contentTokens } from './prune.js';
 
+/**
+ * PromptForge's own section tags and headings.
+ *
+ * Without these the guard flagged `output_format`, `acceptance_criteria` and
+ * `final_instruction` as invented identifiers, because the snake_case shape
+ * matches a real identifier. They are this tool's scaffolding, not invented
+ * facts, so they are allowlisted by name.
+ */
+const STRUCTURAL_TAGS = new Set([
+  'role', 'context', 'objective', 'approach', 'constraints', 'parameters',
+  'output_format', 'output', 'format', 'examples', 'example', 'input',
+  'acceptance_criteria', 'acceptance', 'criteria', 'final_instruction',
+  'instructions', 'task', 'step', 'steps', 'open_question',
+  // Heading forms, in case a model emits them as words.
+  'outputformat', 'acceptancecriteria', 'finalinstruction', 'openquestion',
+]);
+
 /** Structural vocabulary the compiler is allowed to add. */
 const ALLOWED_ADDITIONS = new Set([
+  ...STRUCTURAL_TAGS,
   'task', 'goal', 'objective', 'context', 'constraints', 'constraint', 'inputs',
   'outputs', 'output', 'input', 'acceptance', 'criteria', 'deliverable',
   'deliverables', 'requirements', 'requirement', 'steps', 'step', 'notes',
@@ -70,9 +88,17 @@ export function verifyRewrite(pruned, output) {
     return { ok: false, dropped: [], invented: [], reason: 'empty output' };
   }
 
+  // Ordered-list markers are formatting, not facts. A numbered Approach
+  // section legitimately contains "10.", "11.", "12.", and neither the
+  // number scan nor the token scan should treat those as invented values.
+  // Stripped once here and used by every check below.
+  const stripMarkers = (s) => s.replace(/^[ 	]*\d{1,3}[.)][ 	]/gm, '');
+  const inScan = stripMarkers(inText);
+  const outScan = stripMarkers(outText);
+
   // --- 1. Nothing dropped -------------------------------------------------
-  const inTokens = contentTokens(inText);
-  const outTokens = contentTokens(outText);
+  const inTokens = contentTokens(inScan);
+  const outTokens = contentTokens(outScan);
   const dropped = [];
   for (const t of inTokens) {
     if (!outTokens.has(t)) dropped.push(t);
@@ -81,8 +107,8 @@ export function verifyRewrite(pruned, output) {
   // --- 2. Nothing invented ------------------------------------------------
   const invented = [];
   for (const pattern of SPECIFIC_PATTERNS) {
-    const inMatches = new Set((inText.match(pattern) || []).map((s) => s.trim()));
-    const outMatches = outText.match(pattern) || [];
+    const inMatches = new Set((inScan.match(pattern) || []).map((s) => s.trim()));
+    const outMatches = outScan.match(pattern) || [];
     for (const m of outMatches) {
       const clean = m.trim();
       if (clean && !inMatches.has(clean) && !ALLOWED_ADDITIONS.has(clean.toLowerCase())) {
