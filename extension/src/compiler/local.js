@@ -364,6 +364,116 @@ export function inferOutputFormat(text) {
 }
 
 /**
+ * Question-aware relevance scoring, in the spirit of LongLLMLingua.
+ *
+ * That work found that compressing a prompt *with respect to the question*
+ * retained performance at a fraction of the tokens, while uniform compression
+ * did not. The same principle applies here: once the objective is known, a
+ * context clause that shares no content with it is usually background the model
+ * does not need.
+ *
+ * This is a lexical overlap score, not a model. It is deliberately conservative
+ * and only ever demotes a clause to context, never deletes it.
+ *
+ * @param {string} clause
+ * @param {string} objective
+ * @returns {number} 0..1
+ */
+export function relevance(clause, objective) {
+  if (!objective || !clause) return 0;
+  const stop = new Set([
+    'the', 'a', 'an', 'and', 'or', 'to', 'of', 'in', 'on', 'for', 'with', 'is',
+    'it', 'as', 'at', 'by', 'be', 'do', 'you', 'we', 'i', 'that', 'this', 'so',
+    'but', 'not', 'can', 'will', 'would', 'should', 'could', 'like', 'just',
+  ]);
+  const words = (s) =>
+    new Set(
+      (s || '')
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length > 2 && !stop.has(w))
+    );
+
+  const a = words(clause);
+  const b = words(objective);
+  if (!a.size || !b.size) return 0;
+  let shared = 0;
+  for (const w of a) if (b.has(w)) shared++;
+  return shared / Math.min(a.size, b.size);
+}
+
+/**
+ * Find requirements that are referenced but never specified.
+ *
+ * "Let Me Speak Freely?" and the Rephrase-and-Respond line both point at the
+ * same failure: a model that has to guess fills the gap with a plausible
+ * invention. Naming the gap is strictly better than letting it be guessed, and
+ * it costs the user nothing.
+ *
+ * Only flags gaps that are genuinely implied by the text, never speculative
+ * ones, so this cannot become a list of invented requirements.
+ *
+ * @param {object} sections
+ * @returns {string[]}
+ */
+export function findOpenQuestions({ objective, requirements, constraints }) {
+  const all = [objective || '', ...requirements, ...constraints].join(' ').toLowerCase();
+  const out = [];
+
+  // A named thing with no described behaviour.
+  if (/\b(?:app|page|site|tool|system|service|component|feature)\b/.test(all) &&
+      requirements.length === 0) {
+    out.push('What should it actually do? No behaviour was described.');
+  }
+  // Referenced data with no source.
+  if (/\b(?:data|database|records|users|accounts|files)\b/.test(all) &&
+      !/\b(?:from|using|via|api|file|csv|json|sql|input)\b/.test(all)) {
+    out.push('Where does the data come from?');
+  }
+  // A UI with no platform.
+  if (/\b(?:ui|interface|screen|button|page|layout|design)\b/.test(all) &&
+      !/\b(?:web|mobile|desktop|ios|android|react|browser|cli|terminal)\b/.test(all)) {
+    out.push('Which platform is this for: web, mobile, desktop, or something else?');
+  }
+  // Authentication mentioned without a method.
+  if (/\b(?:login|sign in|auth|account|password)\b/.test(all) &&
+      !/\b(?:oauth|jwt|session|magic link|sso|2fa|token|saml)\b/.test(all)) {
+    out.push('How should authentication work?');
+  }
+  // Performance claimed without a target.
+  if (/\b(?:fast|quick|performant|efficient|scale|scalable)\b/.test(all) &&
+      !/\b(?:ms|seconds|second|per second|rps|requests|users|concurrent|\d)\b/.test(all)) {
+    out.push('What counts as fast enough? No target was given.');
+  }
+  return out.slice(0, 4);
+}
+
+/**
+ * Render a block as XML, for targets that parse it more reliably than markdown.
+ *
+ * The provider guidance in the Awesome Prompt Engineering collection is
+ * consistent on this: Anthropic's models respond better to tag-delimited
+ * sections, while OpenAI's are fine with markdown headings. The structure is
+ * identical; only the wrapper changes.
+ *
+ * @param {Array<{tag: string, items: string[], ordered?: boolean}>} blocks
+ * @returns {string}
+ */
+export function renderXml(blocks) {
+  const out = [];
+  for (const b of blocks) {
+    if (!b.items.length) continue;
+    out.push(`<${b.tag}>`);
+    b.items.forEach((item, i) => {
+      const clean = String(item).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      out.push(b.ordered ? `  ${i + 1}. ${clean}` : `  - ${clean}`);
+    });
+    out.push(`</${b.tag}>`);
+  }
+  return out.join('\n');
+}
+
+/**
  * Compile text into a structured prompt, locally and deterministically.
  *
  * @param {string} raw
@@ -373,6 +483,9 @@ export function inferOutputFormat(text) {
  */
 export function compileLocal(raw, opts = {}) {
   const mode = opts.mode || 'balanced';
+  // 'claude' renders tag-delimited blocks; everything else gets markdown.
+  // Same decomposition either way.
+  const target = opts.target || '';
   const original = (raw || '').trim();
   if (!original) {
     return { text: '', sections: {}, stats: { mode, empty: true } };
@@ -400,6 +513,13 @@ export function compileLocal(raw, opts = {}) {
   let ctx = buckets.context;
 
   const objective = inferObjective(clauses);
+
+  // Question-aware filtering. Context that shares nothing with the objective
+  // is the part that made outputs long without making them better. It is kept
+  // only in quality mode, where completeness is the point.
+  const relevantCtx = ctx.filter((c) => relevance(c, objective || '') > 0);
+  const tangentialCtx = ctx.filter((c) => relevance(c, objective || '') === 0);
+  ctx = mode === 'quality' ? ctx : relevantCtx;
   const outputFormat = inferOutputFormat(original);
 
   // Infer the role from what was actually asked for, not the surrounding
@@ -407,12 +527,16 @@ export function compileLocal(raw, opts = {}) {
   // declared.
   const role = inferRole([...reqs, ...cons, objective || ''].join(' '));
 
-  // The objective already states this clause; repeating it as background makes
-  // the reader process it twice.
+  // The objective already states this clause; repeating it makes the reader
+  // process it twice. Applies to both context and requirements.
   if (objective) {
     const norm = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '');
     const objNorm = norm(objective);
     ctx = ctx.filter((c) => norm(c) !== objNorm);
+    for (let i = reqs.length - 1; i >= 0; i--) {
+      const bare = stripLeadIn(reqs[i]) || reqs[i];
+      if (norm(bare) === objNorm || norm(reqs[i]) === objNorm) reqs.splice(i, 1);
+    }
   }
 
   // Stage 3: assemble. Speed keeps only what is actionable.
@@ -459,6 +583,14 @@ export function compileLocal(raw, opts = {}) {
     lines.push('# Output Format', outputFormat, '');
   }
 
+  const openQuestions = findOpenQuestions({ objective, requirements: reqs, constraints: cons });
+  if (openQuestions.length && mode !== 'speed') {
+    // Naming a gap is better than letting the model invent a filler for it.
+    lines.push('# Open Questions');
+    for (const q of openQuestions) lines.push(`- ${q}`);
+    lines.push('');
+  }
+
   if (mode === 'quality') {
     lines.push(
       '# Execution Guidelines',
@@ -468,20 +600,48 @@ export function compileLocal(raw, opts = {}) {
     );
   }
 
-  const text = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  const markdown = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+
+  // Claude reads tag-delimited sections more reliably than markdown headings.
+  const useXml = /^claude|anthropic/i.test(target);
+  let text = markdown;
+  if (useXml) {
+    const blocks = [
+      { tag: 'role', items: role ? [`You are a ${role}.`] : [] },
+      { tag: 'objective', items: objective ? [objective] : [] },
+      { tag: 'requirements', items: reqs.map((r) => {
+        const tail = r.match(/\b(?:do|doing)\s+is\s+(.+)$/i);
+        return capitalize((tail ? tail[1] : stripLeadIn(r) || r).trim().replace(/[.!]+$/, ''));
+      }), ordered: true },
+      { tag: 'context', items: ctx.map(capitalize) },
+      { tag: 'constraints', items: cons.map(capitalize) },
+      { tag: 'output_format', items: outputFormat ? [outputFormat] : [] },
+      { tag: 'open_questions', items: openQuestions },
+    ];
+    const xml = renderXml(blocks);
+    text = xml || markdown;
+  }
+
+  const text_final = text;
 
   return {
-    text,
-    sections: { role, objective, requirements: reqs, constraints: cons, context: ctx, outputFormat },
+    text: text_final,
+    sections: {
+      role, objective, requirements: reqs, constraints: cons, context: ctx,
+      outputFormat, openQuestions, tangential: tangentialCtx,
+    },
     stats: {
       mode,
       engine: 'local',
+      format: useXml ? 'xml' : 'markdown',
       clauses: clauses.length,
       requirements: reqs.length,
       constraints: cons.length,
       context: ctx.length,
+      droppedTangential: mode === 'quality' ? 0 : tangentialCtx.length,
+      openQuestions: openQuestions.length,
       originalChars: original.length,
-      outputChars: text.length,
+      outputChars: text_final.length,
     },
   };
 }

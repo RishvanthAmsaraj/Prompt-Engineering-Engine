@@ -1,3 +1,5 @@
+import { renderXml } from './local.js';
+
 /**
  * "Help Me Prompt" mode: ask targeted questions, then compile the answers.
  *
@@ -120,9 +122,12 @@ function cap(s) {
  * @param {Record<string, string>} answers
  * @returns {{text: string, ok: boolean, missing: string[]}}
  */
-export function compileFromAnswers(answers) {
+export function compileFromAnswers(answers, opts = {}) {
   const v = validate(answers);
   if (!v.ok) return { text: '', ok: false, missing: v.missing };
+
+  // Claude parses tag-delimited sections more reliably than markdown headings.
+  const useXml = /^claude|anthropic/i.test(opts.target || '');
 
   const goal = (answers.goal || '').trim();
   const features = splitItems(answers.features || '');
@@ -165,9 +170,24 @@ export function compileFromAnswers(answers) {
     ''
   );
 
-  return {
-    text: lines.join('\n').replace(/\n{3,}/g, '\n\n').trim(),
-    ok: true,
-    missing: [],
-  };
+  const markdown = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (!useXml) return { text: markdown, ok: true, missing: [] };
+
+  // Same content, tag-delimited.
+  const blocks = [
+    { tag: 'role', items: role ? [`You are a ${role}.`] : [] },
+    { tag: 'objective', items: [cap(name ? `${goal} (called "${name}")` : goal)] },
+    { tag: 'requirements', items: features.map(cap), ordered: true },
+    { tag: 'audience', items: audience ? [cap(audience)] : [] },
+    { tag: 'constraints', items: constraints.map(cap) },
+    {
+      tag: 'execution_guidelines',
+      items: [
+        'Build only what is specified above. Do not add unrequested features.',
+        'If something essential is missing, state what you need instead of guessing.',
+        'Explain any decision that is not forced by the requirements.',
+      ],
+    },
+  ];
+  return { text: renderXml(blocks) || markdown, ok: true, missing: [] };
 }

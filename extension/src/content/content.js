@@ -598,7 +598,7 @@ function guideNext() {
     return;
   }
 
-  const r = compileFromAnswers(guide.answers);
+  const r = compileFromAnswers(guide.answers, { target: resolvedProfile() });
   if (!r.ok) {
     u.guideHint.textContent = 'Answer the required questions first.';
     u.guideHint.style.color = '#ffb86b';
@@ -765,7 +765,10 @@ async function runCompile() {
 
   let res;
   if (!useModel) {
-    const local = compileLocal(raw, { mode });
+    // The target decides the rendering: Claude reads tag-delimited blocks more
+    // reliably than markdown headings, so the same decomposition is emitted
+    // in whichever wrapper that model parses best.
+    const local = compileLocal(raw, { mode, target: resolvedProfile() });
     res = {
       ok: true,
       text: local.text,
