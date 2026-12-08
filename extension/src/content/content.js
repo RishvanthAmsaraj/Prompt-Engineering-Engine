@@ -12,6 +12,7 @@
  */
 
 import { adapterFor, findComposer } from './adapters.js';
+import { detectProfile } from './detect.js';
 import { PROFILES, PROFILE_ORDER } from '../compiler/profiles.js';
 
 const HOST_ID = 'promptforge-root';
@@ -46,32 +47,47 @@ function ensureUi() {
   shadow.innerHTML = `
     <style>
       :host { all: initial; }
-      .pf-pill, .pf-pop {
+      .pf-orb, .pf-pop {
         font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         color: #e8edf5; box-sizing: border-box;
       }
-      .pf-pill {
-        position: fixed; display: none; align-items: center; gap: 6px;
-        padding: 5px 10px; border-radius: 999px; cursor: pointer;
-        background: rgba(16, 20, 30, 0.92); border: 1px solid rgba(120, 150, 200, 0.28);
-        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35); user-select: none;
-        transition: border-color 120ms ease, transform 120ms ease;
+
+      /* A 30px circle that sits just above the composer's send button. It only
+         appears once there is text to compile, so an empty box stays clean. */
+      .pf-orb {
+        position: fixed; display: none; width: 30px; height: 30px;
+        align-items: center; justify-content: center;
+        border-radius: 50%; cursor: pointer; padding: 0;
+        background: rgba(18, 23, 34, 0.94);
+        border: 1px solid rgba(120, 150, 200, 0.32);
+        box-shadow: 0 3px 12px rgba(0, 0, 0, 0.4);
+        transition: border-color 140ms ease, transform 140ms ease, opacity 140ms ease;
       }
-      .pf-pill:hover { border-color: #5ad1ff; transform: translateY(-1px); }
-      .pf-pill[data-show="1"] { display: inline-flex; }
-      .pf-pill[data-busy="1"] { opacity: 0.7; cursor: progress; }
-      .pf-dot { width: 7px; height: 7px; border-radius: 50%; background: #5ad1ff; }
-      .pf-pill[data-busy="1"] .pf-dot { animation: pf-pulse 1s ease-in-out infinite; }
+      .pf-orb:hover { border-color: #5ad1ff; transform: scale(1.08); }
+      .pf-orb[data-show="1"] { display: inline-flex; }
+      .pf-orb[data-busy="1"] { cursor: progress; }
+      .pf-orb svg { width: 15px; height: 15px; stroke: #5ad1ff; fill: none; stroke-width: 2;
+        stroke-linecap: round; stroke-linejoin: round; }
+      .pf-orb[data-busy="1"] svg { animation: pf-pulse 1s ease-in-out infinite; }
       @keyframes pf-pulse { 50% { opacity: 0.25; } }
 
+      /* The menu grows out of the orb rather than appearing elsewhere, so the
+         eye does not have to travel and nothing covers the composer text. */
       .pf-pop {
-        position: fixed; display: none; width: 340px; max-width: calc(100vw - 24px);
-        padding: 12px; border-radius: 12px;
+        position: fixed; display: none; width: 320px; max-width: calc(100vw - 24px);
+        padding: 12px; border-radius: 14px;
         background: rgba(14, 18, 27, 0.97); border: 1px solid rgba(120, 150, 200, 0.3);
         box-shadow: 0 12px 34px rgba(0, 0, 0, 0.5);
+        transform-origin: bottom right;
+        animation: pf-grow 160ms cubic-bezier(0.2, 0.9, 0.3, 1);
       }
       .pf-pop[data-show="1"] { display: block; }
+      @keyframes pf-grow {
+        from { opacity: 0; transform: scale(0.86) translateY(6px); }
+        to { opacity: 1; transform: scale(1) translateY(0); }
+      }
       .pf-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+      .pf-autohint { font-size: 11px; color: #8b9bb4; margin: -4px 0 8px; }
       .pf-label { font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: #8b9bb4; }
       select, button {
         font: inherit; color: inherit; background: rgba(255, 255, 255, 0.06);
@@ -99,15 +115,19 @@ function ensureUi() {
       .pf-actions button { flex: 1; }
     </style>
 
-    <div class="pf-pill" data-show="0" role="button" tabindex="0" title="Compile this prompt (Alt+P)">
-      <span class="pf-dot"></span><span class="pf-pill-text">Compile</span>
-    </div>
+    <button type="button" class="pf-orb" data-show="0" aria-label="Compile this prompt"
+            title="Compile this prompt (Alt+P)">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M12 3v4M12 17v4M3 12h4M17 12h4M6.3 6.3l2.8 2.8M14.9 14.9l2.8 2.8M6.3 17.7l2.8-2.8M14.9 9.1l2.8-2.8"/>
+      </svg>
+    </button>
 
     <div class="pf-pop" data-show="0" role="dialog" aria-label="PromptForge">
       <div class="pf-row">
         <span class="pf-label">Target</span>
         <select class="pf-profile"></select>
       </div>
+      <div class="pf-autohint" hidden></div>
       <div class="pf-row">
         <span class="pf-label">Mode</span>
         <div class="pf-modes">
@@ -129,8 +149,7 @@ function ensureUi() {
   (document.documentElement || document.body).appendChild(host);
 
   ui = {
-    pill: shadow.querySelector('.pf-pill'),
-    pillText: shadow.querySelector('.pf-pill-text'),
+    orb: shadow.querySelector('.pf-orb'),
     pop: shadow.querySelector('.pf-pop'),
     profileSel: shadow.querySelector('.pf-profile'),
     modeBtns: [...shadow.querySelectorAll('.pf-modes button')],
@@ -141,6 +160,10 @@ function ensureUi() {
     closeBtn: shadow.querySelector('.pf-close'),
   };
 
+  const auto = document.createElement('option');
+  auto.value = 'auto';
+  auto.textContent = 'Auto-detect';
+  ui.profileSel.appendChild(auto);
   for (const id of PROFILE_ORDER) {
     const opt = document.createElement('option');
     opt.value = id;
@@ -148,7 +171,7 @@ function ensureUi() {
     ui.profileSel.appendChild(opt);
   }
 
-  ui.pill.addEventListener('click', (e) => {
+  ui.orb.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
     openPopover();
@@ -162,7 +185,10 @@ function ensureUi() {
       persist({ mode: b.dataset.mode });
     });
   }
-  ui.profileSel.addEventListener('change', () => persist({ targetProfile: ui.profileSel.value }));
+  ui.profileSel.addEventListener('change', () => {
+    syncAutoHint();
+    persist({ targetProfile: ui.profileSel.value });
+  });
 
   // A click outside the popover closes it. Composed path is needed because the
   // popover lives in a shadow root.
@@ -171,7 +197,7 @@ function ensureUi() {
     (e) => {
       if (!ui.pop.dataset.show || ui.pop.dataset.show === '0') return;
       const path = e.composedPath();
-      if (path.includes(ui.pop) || path.includes(ui.pill)) return;
+      if (path.includes(ui.pop) || path.includes(ui.orb)) return;
       closePopover();
     },
     true
@@ -183,29 +209,113 @@ function ensureUi() {
 // ----------------------------------------------------------------------
 // Positioning
 // ----------------------------------------------------------------------
+
+/**
+ * Find the composer's send/submit button.
+ *
+ * Every chat app marks it differently, so this is a ranked heuristic rather
+ * than a selector: an explicit submit attribute wins, then an aria-label, then
+ * a button inside the composer's own bounding box. Getting this right is what
+ * lets the orb sit where the user expects instead of floating arbitrarily.
+ */
+function findSendButton(el) {
+  if (!el) return null;
+  const box = el.getBoundingClientRect();
+  const scope = el.closest('form, [class*="composer"], [class*="input"], [class*="chat"]') || el.parentElement || document.body;
+
+  // 1. Explicit submit semantics.
+  const explicit = scope.querySelector('button[type="submit"], [data-testid*="send" i], [aria-label*="send" i], [aria-label*="submit" i]');
+  if (explicit && isVisible(explicit)) return explicit;
+
+  // 2. Any button overlapping the composer's box, right-most first: the send
+  //    button is reliably at the right edge of the row.
+  const candidates = [...document.querySelectorAll('button, [role="button"]')].filter((b) => {
+    if (!isVisible(b)) return false;
+    const r = b.getBoundingClientRect();
+    if (r.width > 80 || r.height > 80) return false; // not a small icon button
+    const overlapsX = r.left >= box.left - 40 && r.right <= box.right + 40;
+    const overlapsY = r.bottom <= box.bottom + 12 && r.top >= box.top - 12;
+    return overlapsX && overlapsY;
+  });
+  if (!candidates.length) return null;
+  return candidates.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right)[0];
+}
+
+function isVisible(node) {
+  const r = node.getBoundingClientRect();
+  if (r.width < 4 || r.height < 4) return false;
+  const cs = getComputedStyle(node);
+  return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0.05;
+}
+
+/**
+ * The composer's outer box: the nearest ancestor of the text field that also
+ * contains the send button.
+ *
+ * This matters for placement. In a chat app the send button sits at the
+ * bottom-right *inside* the rounded composer, so "above the send button" would
+ * land inside the text area. The orb belongs above the composer's box,
+ * horizontally aligned with the send button.
+ */
+function composerBox(el, send) {
+  if (!el) return null;
+  if (!send) return el.getBoundingClientRect();
+  let node = el.parentElement;
+  for (let i = 0; i < 8 && node && node !== document.body; i++) {
+    if (node.contains(send)) {
+      const r = node.getBoundingClientRect();
+      // Ignore a full-page wrapper: the composer box is not the viewport.
+      if (r.height < window.innerHeight * 0.9) return r;
+    }
+    node = node.parentElement;
+  }
+  return el.getBoundingClientRect();
+}
+
 function position() {
   const el = state.el;
   if (!el) return;
-  const r = el.getBoundingClientRect();
   const u = ensureUi();
+  const ORB = 30;
+  const GAP = 8;
 
-  // Pill: top-right inside the composer, clear of the send button.
-  const pillW = u.pill.offsetWidth || 92;
-  u.pill.style.top = `${Math.max(4, r.top + 6)}px`;
-  u.pill.style.left = `${Math.max(4, r.right - pillW - 10)}px`;
-  u.pill.dataset.show = '1';
+  const send = findSendButton(el);
+  const box = composerBox(el, send);
 
-  // Popover: below the composer when there is room, above it otherwise.
-  const popH = u.pop.offsetHeight || 260;
-  const below = r.bottom + 8;
-  const top = below + popH < window.innerHeight ? below : Math.max(8, r.top - popH - 8);
-  u.pop.style.top = `${top}px`;
-  u.pop.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 356))}px`;
+  let top;
+  let left;
+  if (send) {
+    const s = send.getBoundingClientRect();
+    // Above the composer's box, aligned with the send button's centre.
+    top = box.top - ORB - GAP;
+    left = s.left + s.width / 2 - ORB / 2;
+  } else {
+    top = box.top - ORB - GAP;
+    left = box.right - ORB - 4;
+  }
+
+  // Never leave the viewport.
+  top = Math.max(4, Math.min(top, window.innerHeight - ORB - 4));
+  left = Math.max(4, Math.min(left, window.innerWidth - ORB - 4));
+
+  u.orb.style.top = `${Math.round(top)}px`;
+  u.orb.style.left = `${Math.round(left)}px`;
+  u.orb.dataset.show = '1';
+
+  // The menu opens upward from the orb, so it stays clear of the composer.
+  if (u.pop.dataset.show === '1') {
+    const popW = u.pop.offsetWidth || 320;
+    const popH = u.pop.offsetHeight || 240;
+    const popLeft = Math.max(8, Math.min(left + ORB - popW, window.innerWidth - popW - 8));
+    const popTop = top - popH - GAP;
+    u.pop.style.top = `${Math.round(popTop < 8 ? Math.min(top + ORB + GAP, window.innerHeight - popH - 8) : popTop)}px`;
+    u.pop.style.left = `${Math.round(popLeft)}px`;
+  }
 }
 
 function hideAll() {
   if (!ui) return;
-  ui.pill.dataset.show = '0';
+  ui.orb.dataset.show = '0';
   ui.pop.dataset.show = '0';
 }
 
@@ -228,6 +338,27 @@ function setMode(mode) {
   for (const b of ui.modeBtns) b.setAttribute('aria-pressed', b.dataset.mode === mode ? 'true' : 'false');
 }
 
+/** Resolve the selected profile, expanding "auto" via page detection. */
+function resolvedProfile() {
+  const sel = ui.profileSel.value;
+  if (sel !== 'auto') return sel;
+  return detectProfile(document).profile;
+}
+
+/** Tell the user what auto-detect picked and why, so it is never a mystery. */
+function syncAutoHint() {
+  const hint = ui.pop.querySelector('.pf-autohint');
+  if (!hint) return;
+  if (ui.profileSel.value !== 'auto') {
+    hint.textContent = '';
+    hint.hidden = true;
+    return;
+  }
+  const d = detectProfile(document);
+  hint.hidden = false;
+  hint.textContent = `Auto: ${PROFILES[d.profile].label} (${d.reason})`;
+}
+
 function persist(patch) {
   chrome.storage.local.get(['pf_settings'], (res) => {
     const next = { ...(res.pf_settings || {}), ...patch };
@@ -248,8 +379,11 @@ function openPopover() {
   const u = ensureUi();
   chrome.storage.local.get(['pf_settings'], (res) => {
     const s = res.pf_settings || {};
-    u.profileSel.value = s.targetProfile || 'claude';
+    // Default to auto-detect: the user should not have to tell the tool which
+    // model they are talking to when the page makes it obvious.
+    u.profileSel.value = s.targetProfile || 'auto';
     setMode(s.mode || 'balanced');
+    syncAutoHint();
   });
 
   u.pop.dataset.show = '1';
@@ -276,7 +410,7 @@ async function runCompile() {
 
   state.busy = true;
   state.original = raw;
-  u.pill.dataset.busy = '1';
+  u.orb.dataset.busy = '1';
   u.replaceBtn.disabled = true;
   setMeta('Compiling...');
 
@@ -285,7 +419,7 @@ async function runCompile() {
     res = await chrome.runtime.sendMessage({
       type: 'pf:compile',
       raw,
-      profile: u.profileSel.value,
+      profile: resolvedProfile(),
       mode: u.modeBtns.find((b) => b.getAttribute('aria-pressed') === 'true')?.dataset.mode,
     });
   } catch (err) {
@@ -293,7 +427,7 @@ async function runCompile() {
   }
 
   state.busy = false;
-  u.pill.dataset.busy = '0';
+  u.orb.dataset.busy = '0';
   u.replaceBtn.disabled = false;
 
   // A failure with a fallback still gets a usable result: the local prune.

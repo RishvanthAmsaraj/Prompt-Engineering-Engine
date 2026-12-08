@@ -31,14 +31,32 @@ const DEFAULTS = {
   showDiff: true,
 };
 
+/** Providers in preference order, used to auto-select when no key is stored. */
+const AUTO_ORDER = ['anthropic', 'openai', 'minimax', 'gemini'];
+
 /** Read settings, filling in defaults so a fresh install works. */
 async function getSettings() {
-  const stored = await chrome.storage.local.get(['pf_settings', 'pf_apiKey']);
-  return {
-    ...DEFAULTS,
-    ...(stored.pf_settings || {}),
-    apiKey: stored.pf_apiKey || '',
-  };
+  const stored = await chrome.storage.local.get(['pf_settings', 'pf_apiKey', 'pf_keys']);
+  const settings = { ...DEFAULTS, ...(stored.pf_settings || {}) };
+
+  // Per-provider keys, so switching provider in options does not strand the
+  // key you already entered for a different one.
+  const keys = stored.pf_keys || {};
+  if (stored.pf_apiKey && !keys[settings.providerId]) keys[settings.providerId] = stored.pf_apiKey;
+
+  // If the chosen provider has no key but another one does, use that instead.
+  // Previously the default was Anthropic, so a user with only a MiniMax key saw
+  // every rewrite fall back to filler-stripping with a warning about a key
+  // they never claimed to have.
+  if (settings.providerId !== 'local' && !keys[settings.providerId]) {
+    const withKey = AUTO_ORDER.find((id) => keys[id]);
+    if (withKey) {
+      settings.providerId = withKey;
+      settings.autoSwitched = true;
+    }
+  }
+
+  return { ...settings, apiKey: keys[settings.providerId] || '', keys };
 }
 
 /**

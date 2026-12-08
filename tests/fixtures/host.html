@@ -1,11 +1,37 @@
 <!doctype html>
-<html><head><meta charset="utf-8"><title>PF host test</title>
-<style>body{font:14px sans-serif;padding:24px;background:#111;color:#eee}
-textarea{width:520px;height:120px;font:13px monospace;padding:8px}
-[contenteditable]{width:520px;min-height:80px;border:1px solid #555;padding:8px;margin-top:14px}</style></head>
-<body>
-<h3>textarea</h3>
-<textarea id="ta">um so like basically I want to uh build a login page with email and password, and it should not use any external libraries, and like it needs rate limiting too</textarea>
-<h3>contenteditable</h3>
-<div id="ce" contenteditable="true">um uh I need to -- I need a CSV export button on the reports page please</div>
-</body></html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Gemini-like host</title>
+    <style>
+      body { margin: 0; background: #131314; color: #e3e3e3; font: 15px/1.5 system-ui, sans-serif;
+             min-height: 100vh; display: flex; flex-direction: column; }
+      .wrap { max-width: 820px; width: 100%; margin: auto auto 0; padding: 0 20px 28px; }
+      /* The rounded "oval" composer a chat app wraps its input in. */
+      .oval {
+        position: relative; margin: 24px auto; padding: 14px 16px 10px;
+        border-radius: 28px; background: #1e1f20; border: 1px solid #3c4043;
+      }
+      textarea {
+        width: 100%; min-height: 76px; border: 0; outline: 0; resize: none;
+        background: transparent; color: inherit; font: inherit;
+      }
+      .row { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 8px; }
+      .model { padding: 5px 10px; border-radius: 999px; background: #2a2b2c; font-size: 13px; }
+      .icon { width: 34px; height: 34px; border-radius: 50%; border: 0; background: #2a2b2c; color: #e3e3e3; }
+      .send { width: 36px; height: 36px; border-radius: 50%; border: 0; background: #a8c7fa; color: #062e6f; font-size: 17px; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="oval">
+        <textarea id="ta">um so like basically I want to uh build a login page with email and password, and it should not use any external libraries, and like it needs rate limiting too</textarea>
+        <div class="row">
+          <span class="model" data-testid="model-selector">Gemini 2.5 Pro</span>
+          <button class="icon" aria-label="Voice input">&#9839;</button>
+          <button class="send" aria-label="Send message">&#8593;</button>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>

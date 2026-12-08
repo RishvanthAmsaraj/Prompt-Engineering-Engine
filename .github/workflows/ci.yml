@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: ['18', '20', '22']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      # The build is not optional: MV3 content scripts are classic scripts, so
+      # bare `import` statements are a runtime syntax error. A build failure
+      # here means the extension would not load in a browser.
+      - name: Build content script
+        run: npm run build
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Verify bundle is an IIFE with no bare imports
+        run: |
+          if grep -qE '^\s*import\s' extension/dist/content.js; then
+            echo "FAIL: bundle contains a bare import; MV3 content scripts are classic scripts"
+            exit 1
+          fi
+          echo "OK: bundle has no bare imports"
+
+      - name: Check no secrets are committed
+        run: |
+          if grep -rIlE '(sk-ant-[A-Za-z0-9_-]{20,}|gho_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,})' \
+               --include='*.js' --include='*.mjs' --include='*.json' --include='*.md' \
+               --exclude-dir=node_modules --exclude-dir=.git . ; then
+            echo "FAIL: a credential-shaped string is committed"
+            exit 1
+          fi
+          echo "OK: no credential-shaped strings"
