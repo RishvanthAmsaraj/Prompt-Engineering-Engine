@@ -13,6 +13,14 @@
 
 import { adapterFor, findComposer } from './adapters.js';
 import { detectProfile } from './detect.js';
+import {
+  ORB_SIZE,
+  clampToViewport,
+  defaultPosition,
+  makeDraggable,
+  menuDirection,
+  menuPosition,
+} from './anchor.js';
 import { PROFILES, PROFILE_ORDER } from '../compiler/profiles.js';
 
 const HOST_ID = 'promptforge-root';
@@ -55,8 +63,9 @@ function ensureUi() {
       /* A 30px circle that sits just above the composer's send button. It only
          appears once there is text to compile, so an empty box stays clean. */
       .pf-orb {
-        position: fixed; display: none; width: 30px; height: 30px;
+        position: fixed; display: none; width: 34px; height: 34px;
         align-items: center; justify-content: center;
+        touch-action: none; /* dragging must not scroll the page */
         border-radius: 50%; cursor: pointer; padding: 0;
         background: rgba(18, 23, 34, 0.94);
         border: 1px solid rgba(120, 150, 200, 0.32);
@@ -171,10 +180,28 @@ function ensureUi() {
     ui.profileSel.appendChild(opt);
   }
 
-  ui.orb.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    openPopover();
+  // Drag to move, click to open. makeDraggable distinguishes the two by
+  // movement threshold, so dragging never opens the menu and clicking never
+  // moves the orb. It registers pointerdown in the CAPTURE phase, which is how
+  // the Horizon AI Signal badge beats host-page handlers attached higher up.
+  makeDraggable(ui.orb, {
+    onMove: (pos) => {
+      orbPos = pos;
+      applyOrbPosition();
+      placeMenu();
+    },
+    onEnd: (pos) => {
+      orbPos = pos;
+      // Persist so the user does not re-place it on every page.
+      chrome.storage.local.set({ pf_orbPos: { x: Math.round(pos.x), y: Math.round(pos.y) } });
+    },
+    onClick: () => openPopover(),
+  });
+
+  // Restore a saved position, defaulting to the bottom-right corner.
+  chrome.storage.local.get(['pf_orbPos'], (res) => {
+    orbPos = res.pf_orbPos || defaultPosition(viewport());
+    applyOrbPosition();
   });
   ui.replaceBtn.addEventListener('click', () => runCompile());
   ui.restoreBtn.addEventListener('click', () => restore());
@@ -210,127 +237,51 @@ function ensureUi() {
 // Positioning
 // ----------------------------------------------------------------------
 
-/**
- * Find the composer's send/submit button.
- *
- * Every chat app marks it differently, so this is a ranked heuristic rather
- * than a selector: an explicit submit attribute wins, then an aria-label, then
- * a button inside the composer's own bounding box. Getting this right is what
- * lets the orb sit where the user expects instead of floating arbitrarily.
- */
-function findSendButton(el) {
-  if (!el) return null;
+// ----------------------------------------------------------------------
+// Anchoring
+//
+// The orb is NOT positioned relative to the host page. Send-button detection
+// was tried and abandoned: the button's accessible name is absent until it is
+// active, the composer mounts late on SPAs, and every fix made the heuristics
+// more elaborate while still failing in the field.
+//
+// A fixed corner needs no knowledge of the host DOM at all. The user drags it
+// if it is in the way, and the position persists.
+// ----------------------------------------------------------------------
 
-  // 1. Explicit submit semantics anywhere on the page. Gemini's send button
-  //    only gains an aria-label once it is active, so this alone is not enough.
-  const explicit = document.querySelector(
-    'button[type="submit"], [data-testid*="send" i], [aria-label*="send" i], [aria-label*="submit" i]'
-  );
-  if (explicit && isVisible(explicit)) return explicit;
+/** Current orb position in viewport pixels. */
+let orbPos = null;
 
-  // 2. A small round icon button near the composer, right-most wins. The send
-  //    button is reliably the last control in the row. Anchored to the
-  //    composer's own box so an unrelated button elsewhere on the page (a
-  //    share icon, a settings gear) cannot win.
-  const box = el.getBoundingClientRect();
-  const candidates = [...document.querySelectorAll('button, [role="button"]')].filter((b) => {
-    if (!isVisible(b)) return false;
-    const r = b.getBoundingClientRect();
-    if (r.width > 72 || r.height > 72) return false; // not a small icon button
-    const nearX = r.right <= box.right + 120 && r.left >= box.left - 120;
-    const nearY = r.top >= box.top - 80 && r.bottom <= box.bottom + 80;
-    return nearX && nearY;
-  });
-  if (!candidates.length) return null;
-
-  // Prefer one whose markup hints at sending, then the right-most.
-  const hinted = candidates.filter((b) =>
-    /send|submit|arrow|up/i.test(
-      (b.getAttribute('aria-label') || '') +
-        (b.getAttribute('data-testid') || '') +
-        (b.className || '') +
-        (b.innerHTML || '').slice(0, 200)
-    )
-  );
-  const pool = hinted.length ? hinted : candidates;
-  return pool.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right)[0];
+function viewport() {
+  return { width: window.innerWidth, height: window.innerHeight };
 }
 
-function isVisible(node) {
-  const r = node.getBoundingClientRect();
-  if (r.width < 4 || r.height < 4) return false;
-  const cs = getComputedStyle(node);
-  return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0.05;
+function applyOrbPosition() {
+  const u = ensureUi();
+  const vp = viewport();
+  orbPos = clampToViewport(orbPos || defaultPosition(vp), vp);
+  u.orb.style.left = `${Math.round(orbPos.x)}px`;
+  u.orb.style.top = `${Math.round(orbPos.y)}px`;
+  u.orb.style.width = `${ORB_SIZE}px`;
+  u.orb.style.height = `${ORB_SIZE}px`;
 }
 
-/**
- * The composer's outer box: the nearest ancestor of the text field that also
- * contains the send button.
- *
- * This matters for placement. In a chat app the send button sits at the
- * bottom-right *inside* the rounded composer, so "above the send button" would
- * land inside the text area. The orb belongs above the composer's box,
- * horizontally aligned with the send button.
- */
-function composerBox(el, send) {
-  if (!el) return null;
-  const own = el.getBoundingClientRect();
-
-  let node = el.parentElement;
-  let best = null;
-  for (let i = 0; i < 8 && node && node !== document.body; i++) {
-    const r = node.getBoundingClientRect();
-    // A composer container is wider than the text field and not the viewport.
-    const isContainer =
-      r.width >= own.width && r.height < window.innerHeight * 0.7 && r.height >= own.height;
-    if (send ? node.contains(send) : isContainer) {
-      if (!best || r.width < best.width) best = r; // smallest fitting ancestor
-      if (send) break;
-    }
-    node = node.parentElement;
-  }
-  return best || own;
+function placeMenu() {
+  const u = ensureUi();
+  if (u.pop.dataset.show !== '1') return;
+  const vp = viewport();
+  const menu = { width: u.pop.offsetWidth || 320, height: u.pop.offsetHeight || 260 };
+  const dir = menuDirection(orbPos, vp, menu);
+  const p = menuPosition(orbPos, menu, dir, vp);
+  u.pop.style.left = `${Math.round(p.x)}px`;
+  u.pop.style.top = `${Math.round(p.y)}px`;
+  // Anchor the grow animation to the corner nearest the orb.
+  u.pop.style.transformOrigin = `${dir.vertical === 'up' ? 'bottom' : 'top'} ${dir.horizontal === 'left' ? 'right' : 'left'}`;
 }
 
 function position() {
-  const el = state.el;
-  if (!el) return;
-  const u = ensureUi();
-  const ORB = 30;
-  const GAP = 8;
-
-  const send = findSendButton(el);
-  const box = composerBox(el, send);
-
-  let top;
-  let left;
-  if (send) {
-    const s = send.getBoundingClientRect();
-    // Above the composer's box, aligned with the send button's centre.
-    top = box.top - ORB - GAP;
-    left = s.left + s.width / 2 - ORB / 2;
-  } else {
-    top = box.top - ORB - GAP;
-    left = box.right - ORB - 4;
-  }
-
-  // Never leave the viewport.
-  top = Math.max(4, Math.min(top, window.innerHeight - ORB - 4));
-  left = Math.max(4, Math.min(left, window.innerWidth - ORB - 4));
-
-  u.orb.style.top = `${Math.round(top)}px`;
-  u.orb.style.left = `${Math.round(left)}px`;
-  u.orb.dataset.show = '1';
-
-  // The menu opens upward from the orb, so it stays clear of the composer.
-  if (u.pop.dataset.show === '1') {
-    const popW = u.pop.offsetWidth || 320;
-    const popH = u.pop.offsetHeight || 240;
-    const popLeft = Math.max(8, Math.min(left + ORB - popW, window.innerWidth - popW - 8));
-    const popTop = top - popH - GAP;
-    u.pop.style.top = `${Math.round(popTop < 8 ? Math.min(top + ORB + GAP, window.innerHeight - popH - 8) : popTop)}px`;
-    u.pop.style.left = `${Math.round(popLeft)}px`;
-  }
+  applyOrbPosition();
+  placeMenu();
 }
 
 function hideAll() {
@@ -520,8 +471,10 @@ function refreshPill() {
   }
   state.el = t.el;
   state.adapter = t.adapter;
-  ensureUi();
-  position();
+  const u = ensureUi();
+  applyOrbPosition();
+  // Only surface the orb once there is something worth compiling.
+  u.orb.dataset.show = '1';
 }
 
 // Keyboard shortcut routed from the service worker.
@@ -561,8 +514,15 @@ function onChange() {
 document.addEventListener('focusin', onChange, true);
 document.addEventListener('input', onChange, true);
 document.addEventListener('keyup', onChange, true);
+// Scroll no longer moves the orb (it is viewport-fixed), but the target may
+// change as the page scrolls, so keep tracking.
 window.addEventListener('scroll', onChange, { passive: true, capture: true });
-window.addEventListener('resize', onChange, { passive: true });
+// A resize can strand a saved position off-screen; re-clamp rather than
+// recompute from the composer.
+window.addEventListener('resize', () => {
+  applyOrbPosition();
+  placeMenu();
+}, { passive: true });
 
 // Scan once on load. Without this the orb only appears after the user types,
 // so a composer that already holds text (a restored draft, a prefilled reply)
