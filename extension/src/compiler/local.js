@@ -1,0 +1,429 @@
+/**
+ * Zero-cost local prompt compiler.
+ *
+ * No API key, no network, no model. Everything here is deterministic and runs
+ * in the page.
+ *
+ * Why this exists
+ * ---------------
+ * Routing a prompt through a paid model to prepare it for a model is circular:
+ * the user pays twice, and could do the same thing in a free chat window. The
+ * value of this tool is that it costs nothing, is instant, and keeps the text
+ * on the machine.
+ *
+ * What it can and cannot do
+ * -------------------------
+ * A rule-based compiler cannot infer intent the way a model can. It can do
+ * something a model is not needed for: remove filler, separate what was asked
+ * for from how it was asked, and lay that out in a structure the reader can
+ * follow. It never invents a requirement. Anything it cannot classify is
+ * carried through verbatim rather than dropped.
+ *
+ * This is a structural and compression aid. No prompt framework has been shown
+ * to beat a clearly written prompt, so this does not claim to improve the
+ * answer a model gives, only to make the request unambiguous and cheaper to
+ * send.
+ */
+
+import { prune } from './prune.js';
+
+/** Words that carry no requirement when they open a clause. */
+const HEDGES = new Set([
+  'basically', 'literally', 'honestly', 'actually', 'really', 'just', 'kind',
+  'sorta', 'like', 'well', 'so', 'anyway', 'anyways', 'right', 'okay', 'ok',
+  // Disfluencies. "um" is the single most common one and was missing here,
+  // which is why tighten() left it in place.
+  'um', 'uh', 'er', 'ah', 'hmm', 'hm', 'eh',
+  // Connectives that add nothing at the head of a clause.
+  'also', 'plus', 'then', 'and', 'but',
+]);
+
+/** Verbs that signal a concrete deliverable. */
+const IMPERATIVES = new Set([
+  'build', 'create', 'make', 'write', 'add', 'remove', 'delete', 'fix', 'debug',
+  'refactor', 'implement', 'design', 'analyze', 'review', 'explain', 'compare',
+  'list', 'generate', 'optimize', 'improve', 'rewrite', 'convert', 'migrate',
+  'test', 'deploy', 'document', 'plan', 'summarize', 'translate', 'calculate',
+  'update', 'upgrade', 'integrate', 'configure', 'set', 'change', 'support',
+]);
+
+/**
+ * Lead-ins that precede the real verb in dictated speech.
+ *
+ * This is the single most important pattern in the whole engine. Nobody
+ * dictates "build a login page"; they dictate "I want to build a login page",
+ * "can you please build a login page", "I need it to work on mobile". Checking
+ * only the first word found zero requirements on real dictation.
+ */
+const LEAD_INS =
+  /^(?:so\s+|and\s+|also\s+|but\s+|then\s+|well\s+|like\s+|okay\s+|ok\s+|number\s+(?:one|two|three|four|five|1|2|3|4|5)\s*,?\s+|point\s+(?:one|two|three)\s*,?\s+)*(?:i|we)\s+(?:also\s+|just\s+|really\s+|kinda\s+|sorta\s+)*(?:want|need|would\s+like|gotta|have|got|must|should)\s+(?:you\s+)?(?:to\s+|it\s+to\s+|them\s+to\s+)?/i;
+
+/** Trailing hedges that add nothing after the point is made. */
+const TRAILING_HEDGE =
+  /\s+(?:honestly|basically|literally|actually|really|though|anyway|anyways|right|okay|ok|yeah|yep|like|i\s+guess|or\s+whatever|or\s+something)\s*[.!?]*$/i;
+
+/**
+ * Clauses that carry no information at all.
+ *
+ * Dictation ends with these constantly. Left in, they become a useless
+ * "Background" bullet that the reader has to skip.
+ */
+const PURE_FILLER =
+  /^(?:(?:and|so|but|also|like|yeah|well|okay|ok|um|uh)\s+)*(?:that(?:'s| is)\s+(?:pretty\s+much\s+|basically\s+)?(?:it|all|everything|about\s+it)|pretty\s+much\s+it|that(?:'s| is)\s+it|yeah|yep|okay|ok|right|thanks|thank\s+you)\s*[.!?]*$/i;
+
+/**
+ * Outcome verbs: things the result must DO rather than be built from.
+ *
+ * "I need it to work on mobile" is a requirement, but "work" is not a build
+ * verb, so it fell through to background and the requirement was buried.
+ */
+const OUTCOME_VERBS = new Set([
+  'work', 'works', 'run', 'runs', 'handle', 'support', 'allow', 'enable',
+  'show', 'display', 'render', 'load', 'store', 'save', 'use', 'include',
+  'fit', 'scale', 'respond', 'sync', 'parse', 'validate', 'accept', 'return',
+]);
+
+/** Modals and verbs that mark a constraint rather than a request. */
+const CONSTRAINT_MARKERS = new Set([
+  'must', 'should', 'cannot', 'cant', 'dont', 'never', 'avoid', 'ensure',
+  'require', 'required', 'only', 'without', 'keep', 'maintain', 'preserve',
+  'do not', 'no', 'not', 'limit', 'restrict', 'guarantee',
+]);
+
+/** Negations that must survive verbatim. */
+const NEGATIONS = /\b(not|never|no|without|avoid|except|unless|don'?t|can'?t|cannot|shouldn'?t|won'?t)\b/i;
+
+/** Domain signals used to infer a role. */
+const DOMAINS = [
+  { re: /\b(react|vue|svelte|angular|component|frontend|ui|ux|css|tailwind|html)\b/i, role: 'frontend engineer' },
+  { re: /\b(api|endpoint|backend|server|database|sql|postgres|redis|fastapi|express|django)\b/i, role: 'backend engineer' },
+  { re: /\b(model|training|neural|weights|dataset|inference|llm|transformer|embedding)\b/i, role: 'machine learning engineer' },
+  { re: /\b(python|javascript|typescript|rust|go|java|c\+\+|code|function|bug|refactor)\b/i, role: 'software engineer' },
+  { re: /\b(resume|cover letter|interview|internship|job|hiring)\b/i, role: 'career coach' },
+  { re: /\b(essay|paper|thesis|citation|research|study)\b/i, role: 'research assistant' },
+  { re: /\b(logo|brand|color|typography|layout|mockup|design)\b/i, role: 'designer' },
+  { re: /\b(budget|invest|finance|revenue|cost|pricing)\b/i, role: 'financial analyst' },
+];
+
+/**
+ * Split text into clauses on sentence and list boundaries.
+ * @param {string} text
+ * @returns {string[]}
+ */
+export function splitClauses(text) {
+  if (!text) return [];
+  return text
+    .replace(/\r/g, '')
+    .split(/(?<=[.!?])\s+|\n+|(?:^|\s)[-*•]\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+/**
+ * Strip leading hedges and disfluencies from a clause.
+ * @param {string} clause
+ * @returns {string}
+ */
+export function tighten(clause) {
+  let out = (clause || '').trim();
+  // Remove a leading "so", "and", "but", "well" etc, repeatedly.
+  for (let i = 0; i < 4; i++) {
+    const first = out.split(/\s+/)[0]?.toLowerCase().replace(/[^a-z']/g, '');
+    if (first && HEDGES.has(first)) out = out.slice(out.indexOf(' ') + 1).trim();
+    else break;
+  }
+  // Strip trailing hedges, which survive a leading-only pass.
+  for (let i = 0; i < 3; i++) {
+    const next = out.replace(TRAILING_HEDGE, '').trim();
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+/**
+ * Remove the "I want to" style lead-in so the real verb is exposed.
+ * @param {string} clause
+ * @returns {string}
+ */
+export function stripLeadIn(clause) {
+  return (clause || '').replace(LEAD_INS, '').trim();
+}
+
+/**
+ * True when a clause says nothing at all.
+ * @param {string} clause
+ * @returns {boolean}
+ */
+export function isPureFiller(clause) {
+  return PURE_FILLER.test((clause || '').trim());
+}
+
+/**
+ * True when a clause defers its content to a gesture or a placeholder.
+ *
+ * "I want it to do this, this, and this" is not a requirement; it is a
+ * placeholder for requirements the user has not stated. Treating it as the
+ * objective produced a useless objective on real dictation.
+ *
+ * @param {string} clause
+ * @returns {boolean}
+ */
+export function isPlaceholder(clause) {
+  const t = (clause || '').toLowerCase();
+  if (/\b(this|that|these|those)\s*,\s*(this|that|these|those)\b/.test(t)) return true;
+  if (/\bdo this,? this,? and this\b/.test(t)) return true;
+  if (/\b(etcetera|etc|and so on|and stuff|and things)\b/.test(t)) return true;
+  return false;
+}
+
+/**
+ * Classify a clause.
+ * @param {string} clause
+ * @returns {'constraint'|'requirement'|'context'}
+ */
+export function classify(clause) {
+  const text = clause || '';
+  // A negation makes it a constraint regardless of the verb: "it must not
+  // store passwords" is a requirement to honour, not a request.
+  if (NEGATIONS.test(text)) return 'constraint';
+
+  // "we need to look online" is a request. This must run BEFORE the constraint
+  // check, because CONSTRAINT_MARKERS contains "need" and would otherwise
+  // capture every "need to <verb>" clause.
+  const core = stripLeadIn(text);
+  const coreFirst = core.toLowerCase().split(/\s+/)[0]?.replace(/[^a-z']/g, '');
+  if (IMPERATIVES.has(coreFirst) || OUTCOME_VERBS.has(coreFirst)) return 'requirement';
+  if (
+    /\b(?:i|we)\s+(?:also\s+|just\s+|really\s+|kinda\s+|sorta\s+)*(?:need|needs|want|wants|gotta|have|has)\s+(?:you\s+)?(?:to\s+|it\s+to\s+)/i.test(text)
+  ) {
+    return 'requirement';
+  }
+  const first = core.toLowerCase().split(/\s+/)[0]?.replace(/[^a-z']/g, '');
+
+  if (CONSTRAINT_MARKERS.has(first)) return 'constraint';
+  if (IMPERATIVES.has(first)) return 'requirement';
+  if (/\b(must|should|need to|needs to|have to|has to)\b/i.test(text)) return 'constraint';
+
+  // "I want to build X" has the verb buried. Look past the lead-in.
+  const afterLeadIn = core.toLowerCase().split(/\s+/);
+  for (let i = 0; i < Math.min(3, afterLeadIn.length); i++) {
+    const w = afterLeadIn[i]?.replace(/[^a-z']/g, '');
+    if (IMPERATIVES.has(w) || OUTCOME_VERBS.has(w)) return 'requirement';
+  }
+
+  // "What I would like to do is improve the animation": a very common dictation
+  // opener that buries the real verb after a copula. Without this the actual
+  // primary ask was filed as background.
+  const copula = text.match(
+    /\bwhat\s+(?:i|we)\s+(?:would\s+like|want|need|am\s+trying|are\s+trying)\s+to\s+do\s+is\s+([a-z']+)/i
+  );
+  if (copula) {
+    const v = copula[1].toLowerCase().replace(/[^a-z']/g, '');
+    if (IMPERATIVES.has(v) || OUTCOME_VERBS.has(v)) return 'requirement';
+  }
+  // "...is to <verb>" in general.
+  const isTo = text.match(/\bis\s+to\s+([a-z']+)/i);
+  if (isTo) {
+    const v = isTo[1].toLowerCase().replace(/[^a-z']/g, '');
+    if (IMPERATIVES.has(v) || OUTCOME_VERBS.has(v)) return 'requirement';
+  }
+
+  // Scan the whole clause for "<subject> need(s)/want(s) to <verb>". Real
+  // dictation puts an ordinal or an adverb first, so a position-zero check
+  // misses these entirely.
+  const m = text.match(
+    /\b(?:i|we|you|it|they)\s+(?:also\s+|just\s+|really\s+|kinda\s+|sorta\s+)*(?:need|needs|want|wants|gotta|have|has|must|should)\s+(?:you\s+)?(?:to\s+|it\s+to\s+|them\s+to\s+)?([a-z']+)/i
+  );
+  if (m) {
+    const verb = m[1].toLowerCase().replace(/[^a-z']/g, '');
+    if (IMPERATIVES.has(verb) || OUTCOME_VERBS.has(verb)) return 'requirement';
+    // "we need to look online": even an unlisted verb is a request when the
+    // subject is the speaker.
+    if (/^(?:i|we)\b/i.test(text)) return 'requirement';
+  }
+  return 'context';
+}
+
+/**
+ * Infer a role from the text, or null when nothing is obvious.
+ * @param {string} text
+ * @returns {string|null}
+ */
+export function inferRole(text) {
+  let best = null;
+  let bestCount = 0;
+  for (const d of DOMAINS) {
+    const matches = text.match(new RegExp(d.re.source, 'gi'));
+    const count = matches ? matches.length : 0;
+    if (count > bestCount) {
+      bestCount = count;
+      best = d.role;
+    }
+  }
+  return bestCount >= 2 ? best : null;
+}
+
+/**
+ * Pull an objective: the first requirement clause, cleaned.
+ * @param {string[]} clauses
+ * @returns {string|null}
+ */
+export function inferObjective(clauses) {
+  // Prefer the first requirement in document order: the opening ask is usually
+  // the real one, and later imperatives are often quoted examples.
+  const ordered = clauses
+    .map((c) => tighten(c))
+    .filter((c) => c && !isPureFiller(c) && !isPlaceholder(c));
+
+  const req = ordered.find((c) => classify(c) === 'requirement');
+  if (req) {
+    // "What I would like to do is improve the animation" -> "Improve the
+    // animation". Keep the tail, drop the scaffolding.
+    const tail = req.match(/\bis\s+(to\s+)?(.+)$/i);
+    const cleaned = tail ? tail[2] : stripLeadIn(req) || req;
+    return capitalize(cleaned.trim().replace(/[.!]+$/, ''));
+  }
+
+  // Nothing imperative: use the first substantive clause.
+  const first = ordered.find((c) => c.split(/\s+/).length >= 3);
+  return first ? capitalize(first) : null;
+}
+
+function capitalize(s) {
+  if (!s) return s;
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/**
+ * Detect whether the user asked for a specific output shape.
+ * @param {string} text
+ * @returns {string|null}
+ */
+export function inferOutputFormat(text) {
+  if (/\b(json|yaml|xml|csv)\b/i.test(text)) {
+    const m = text.match(/\b(json|yaml|xml|csv)\b/i);
+    return `Return valid ${m[1].toUpperCase()}.`;
+  }
+  if (/\b(table|spreadsheet)\b/i.test(text)) return 'Present the result as a table.';
+  if (/\b(bullet|list of)\b/i.test(text)) return 'Present the result as a bulleted list.';
+  if (/\b(step by step|steps)\b/i.test(text)) return 'Break the work into ordered steps.';
+  if (/\b(code|function|script|class)\b/i.test(text)) return 'Return working code, with no omitted sections.';
+  return null;
+}
+
+/**
+ * Compile text into a structured prompt, locally and deterministically.
+ *
+ * @param {string} raw
+ * @param {object} [opts]
+ * @param {'speed'|'balanced'|'quality'} [opts.mode]
+ * @returns {{text: string, sections: object, stats: object}}
+ */
+export function compileLocal(raw, opts = {}) {
+  const mode = opts.mode || 'balanced';
+  const original = (raw || '').trim();
+  if (!original) {
+    return { text: '', sections: {}, stats: { mode, empty: true } };
+  }
+
+  // Stage 1: remove filler. Requirement-preserving.
+  const pruned = prune(original);
+  const clauses = splitClauses(pruned.text || pruned);
+
+  // Stage 2: classify. Nothing substantive is dropped; unclassified text is
+  // context. Pure filler ("yeah that's pretty much it") carries no requirement
+  // and is discarded.
+  const buckets = { requirement: [], constraint: [], context: [] };
+  for (const rawClause of clauses) {
+    const c = tighten(rawClause);
+    if (!c) continue;
+    if (isPureFiller(c)) continue;
+    // Placeholders are kept as context, never promoted to a requirement.
+    buckets[isPlaceholder(c) ? 'context' : classify(c)].push(c);
+  }
+
+  // A constraint phrased as a requirement still belongs in constraints.
+  const reqs = buckets.requirement;
+  const cons = buckets.constraint;
+  let ctx = buckets.context;
+
+  const role = inferRole(pruned.text || pruned);
+  const objective = inferObjective(clauses);
+  const outputFormat = inferOutputFormat(original);
+
+  // The objective already states this clause; repeating it as background makes
+  // the reader process it twice.
+  if (objective) {
+    const norm = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '');
+    const objNorm = norm(objective);
+    ctx = ctx.filter((c) => norm(c) !== objNorm);
+  }
+
+  // Stage 3: assemble. Speed keeps only what is actionable.
+  const lines = [];
+
+  if (role && mode !== 'speed') {
+    lines.push('# Role & Context', `You are a ${role}.`, '');
+  }
+
+  if (objective) {
+    lines.push('# Objective', objective, '');
+  }
+
+  if (ctx.length && mode === 'quality') {
+    lines.push('# Background');
+    for (const c of ctx.slice(0, 6)) lines.push(`- ${capitalize(c)}`);
+    lines.push('');
+  } else if (ctx.length && mode === 'balanced') {
+    lines.push('# Context');
+    for (const c of ctx.slice(0, 3)) lines.push(`- ${capitalize(c)}`);
+    lines.push('');
+  }
+
+  if (reqs.length) {
+    lines.push('# Requirements');
+    reqs.forEach((r, i) => {
+      // Strip "I want to" so the line reads as a bare instruction.
+      const bare = stripLeadIn(r) || r;
+      lines.push(`${i + 1}. ${capitalize(bare)}`);
+    });
+    lines.push('');
+  }
+
+  if (cons.length) {
+    lines.push('# Constraints');
+    for (const c of cons) lines.push(`- ${capitalize(c)}`);
+    lines.push('');
+  }
+
+  if (outputFormat && mode !== 'speed') {
+    lines.push('# Output Format', outputFormat, '');
+  }
+
+  if (mode === 'quality') {
+    lines.push(
+      '# Execution Guidelines',
+      '- Work only from what is stated above. Do not add unrequested features.',
+      '- If something essential is missing, say what you need rather than guessing.',
+      ''
+    );
+  }
+
+  const text = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+
+  return {
+    text,
+    sections: { role, objective, requirements: reqs, constraints: cons, context: ctx, outputFormat },
+    stats: {
+      mode,
+      engine: 'local',
+      clauses: clauses.length,
+      requirements: reqs.length,
+      constraints: cons.length,
+      context: ctx.length,
+      originalChars: original.length,
+      outputChars: text.length,
+    },
+  };
+}

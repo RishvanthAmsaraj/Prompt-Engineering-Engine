@@ -22,6 +22,7 @@ import {
   menuPosition,
 } from './anchor.js';
 import { PROFILES, PROFILE_ORDER } from '../compiler/profiles.js';
+import { compileLocal } from '../compiler/local.js';
 
 const HOST_ID = 'promptforge-root';
 const MIN_CHARS = 12; // below this there is nothing worth a model call
@@ -385,16 +386,35 @@ async function runCompile() {
   u.replaceBtn.disabled = true;
   setMeta('Compiling...');
 
+  const mode = u.modeBtns.find((b) => b.getAttribute('aria-pressed') === 'true')?.dataset.mode;
+
   let res;
   try {
     res = await chrome.runtime.sendMessage({
       type: 'pf:compile',
       raw,
       profile: resolvedProfile(),
-      mode: u.modeBtns.find((b) => b.getAttribute('aria-pressed') === 'true')?.dataset.mode,
+      mode,
     });
   } catch (err) {
     res = { ok: false, error: String(err?.message || err) };
+  }
+
+  // A model call is optional. When there is no key, or it fails, or it is
+  // switched off, compile locally: free, instant, and nothing leaves the page.
+  // Requiring a paid key to prepare a prompt for a model defeats the point.
+  const wantsLocal = state.settings?.engine === 'local';
+  const modelFailed = !res || !res.ok;
+  if (wantsLocal || modelFailed) {
+    const local = compileLocal(raw, { mode });
+    res = {
+      ok: true,
+      text: local.text,
+      engine: 'local',
+      note: wantsLocal
+        ? 'Compiled locally. No API call was made.'
+        : 'No model available, so this was compiled locally. Nothing left your browser.',
+    };
   }
 
   state.busy = false;
@@ -425,7 +445,8 @@ async function runCompile() {
     const parts = [];
     if (lost.length) parts.push(`dropped: ${lost.join(', ')}`);
     if (invented.length) parts.push(`invented: ${invented.join(', ')}`);
-    const why = parts.length ? parts.join('; ') : res.guardNote;
+    // A missing reason must not render as the literal "undefined".
+    const why = parts.length ? parts.join('; ') : res.guardNote || 'the rewrite lost or invented content';
     setMeta(`Model rewrite rejected (${why}). Used the safe version.`, 'warn');
   } else {
     const saved = res.tokens.before - res.tokens.after;
@@ -446,13 +467,76 @@ async function runCompile() {
   }
 
   // Replace in place. Same code path as restore, so undo cannot diverge.
-  state.adapter.write(state.el, text);
+  const target = resolveComposer();
+  if (!target) throw new Error('Could not find the chat box to write into.');
+  if (!writeVerified(target.adapter, target.el, result.text)) {
+    throw new Error('The chat box did not accept the rewritten text. Nothing was changed.');
+  }
   position();
 }
 
+/**
+ * Re-resolve the composer, discarding a stale cached element.
+ *
+ * Chat apps re-render their composer as state changes, which detaches the node
+ * we captured earlier. Writing to a detached node succeeds silently and changes
+ * nothing on screen, so a cached reference must never be trusted.
+ */
+function resolveComposer() {
+  if (state.el && state.el.isConnected && document.contains(state.el)) return { el: state.el, adapter: state.adapter };
+  const t = currentTarget();
+  if (t) {
+    state.el = t.el;
+    state.adapter = t.adapter;
+    return t;
+  }
+  return null;
+}
+
+/**
+ * Write text and confirm it actually landed.
+ *
+ * A host editor may reject an execCommand write (wrong selection, re-render in
+ * flight). Without reading back we would report success while the screen shows
+ * the old text, which is worse than reporting a failure.
+ *
+ * @returns {boolean} true when the composer now holds exactly `text`
+ */
+function writeVerified(adapter, el, text) {
+  try {
+    adapter.restore(el, text);
+  } catch {
+    return false;
+  }
+  const landed = (adapter.read(el) || '').trim() === text.trim();
+  if (landed) return true;
+
+  // Second attempt: refocus first. Some editors ignore writes made while
+  // unfocused or mid-transition.
+  try {
+    el.focus();
+    adapter.restore(el, text);
+  } catch {
+    return false;
+  }
+  return (adapter.read(el) || '').trim() === text.trim();
+}
+
 function restore() {
-  if (!state.el || !state.original) return;
-  state.adapter.restore(state.el, state.original);
+  if (!state.original) {
+    ui.meta.textContent = 'Nothing to undo: no original text was captured.';
+    return;
+  }
+  const t = resolveComposer();
+  if (!t) {
+    ui.meta.textContent = 'Could not find the chat box to restore into. Nothing was changed.';
+    return;
+  }
+  const ok = writeVerified(t.adapter, t.el, state.original);
+  if (!ok) {
+    ui.meta.textContent = 'Undo failed: the chat box did not accept the original text. Nothing was changed.';
+    return;
+  }
   const u = ensureUi();
   u.out.dataset.show = '0';
   u.restoreBtn.disabled = true;
