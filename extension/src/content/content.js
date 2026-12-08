@@ -23,6 +23,7 @@ import {
 } from './anchor.js';
 import { PROFILES, PROFILE_ORDER } from '../compiler/profiles.js';
 import { compileLocal } from '../compiler/local.js';
+import { QUESTIONS, compileFromAnswers } from '../compiler/guide.js';
 
 const HOST_ID = 'promptforge-root';
 const MIN_CHARS = 12; // below this there is nothing worth a model call
@@ -89,9 +90,48 @@ function ensureUi() {
         background: rgba(14, 18, 27, 0.97); border: 1px solid rgba(120, 150, 200, 0.3);
         box-shadow: 0 12px 34px rgba(0, 0, 0, 0.5);
         transform-origin: bottom right;
-        animation: pf-grow 160ms cubic-bezier(0.2, 0.9, 0.3, 1);
+        /* Morph: geometry animates from the orb's circle to the full panel.
+           The old keyframe scale-in only grew the panel from a corner; it did
+           not read as the orb itself opening. */
+        transition: width .26s cubic-bezier(.2,.9,.3,1),
+                    height .26s cubic-bezier(.2,.9,.3,1),
+                    border-radius .26s cubic-bezier(.2,.9,.3,1),
+                    left .26s cubic-bezier(.2,.9,.3,1),
+                    top .26s cubic-bezier(.2,.9,.3,1),
+                    opacity .16s ease;
+        overflow: hidden;
       }
       .pf-pop[data-show="1"] { display: block; }
+
+      /* Children fade in only once the shell has grown, so text never appears
+         inside a circle. */
+      .pf-pop > * {
+        opacity: 0;
+        transition: opacity .14s ease .12s;
+      }
+      .pf-pop[data-open="1"] > * { opacity: 1; }
+
+      /* Collapsing: content leaves immediately, shell shrinks back to a dot. */
+      .pf-pop[data-closing="1"] > * { opacity: 0; transition: opacity .08s ease; }
+      .pf-pop[data-closing="1"] { pointer-events: none; }
+
+      /* Guided mode: one question at a time, with a progress row. */
+      .pf-guide { display: none; }
+      .pf-guide[data-show="1"] { display: block; }
+      .pf-q { font-size: 14px; font-weight: 600; color: #eef2ff; margin: 0 0 4px; }
+      .pf-hint { font-size: 11.5px; color: #8a93a8; margin: 0 0 8px; line-height: 1.45; }
+      .pf-ans {
+        width: 100%; box-sizing: border-box; min-height: 62px; resize: vertical;
+        padding: 8px 10px; border-radius: 9px; font: inherit; font-size: 13px;
+        background: #10151f; color: #e8edf8; border: 1px solid rgba(120,150,200,.28);
+      }
+      .pf-ans:focus { outline: none; border-color: #35c9ff; }
+      .pf-progress { display: flex; gap: 4px; margin: 10px 0 8px; }
+      .pf-dot { flex: 1; height: 3px; border-radius: 2px; background: rgba(120,150,200,.2); }
+      .pf-dot[data-on="1"] { background: #35c9ff; }
+      .pf-row { display: flex; gap: 6px; }
+      .pf-row > button { flex: 1; }
+      .pf-guide .pf-btn-ghost { flex: 0 0 auto; padding: 0 12px; }
       @keyframes pf-grow {
         from { opacity: 0; transform: scale(0.86) translateY(6px); }
         to { opacity: 1; transform: scale(1) translateY(0); }
@@ -108,6 +148,16 @@ function ensureUi() {
       button:hover:not(:disabled) { border-color: #5ad1ff; }
       button:disabled { opacity: 0.5; cursor: default; }
       .pf-primary { background: #5ad1ff; color: #04121b; border-color: #5ad1ff; font-weight: 600; }
+      .pf-tabs { display: flex; gap: 4px; margin-bottom: 10px; }
+      .pf-tabs button {
+        flex: 1; font-size: 12px; padding: 7px 8px; border-radius: 8px;
+        background: transparent; color: #9aa5bd; border: 1px solid transparent;
+      }
+      .pf-tabs button[aria-selected="true"] {
+        background: rgba(90, 209, 255, 0.14); color: #eef2ff;
+        border-color: rgba(90, 209, 255, 0.4);
+      }
+      .pf-panel[hidden] { display: none; }
       .pf-modes { display: flex; gap: 4px; }
       .pf-modes button { flex: 1; }
       .pf-modes button[aria-pressed="true"] { border-color: #5ad1ff; background: rgba(90, 209, 255, 0.18); }
@@ -133,25 +183,54 @@ function ensureUi() {
     </button>
 
     <div class="pf-pop" data-show="0" role="dialog" aria-label="PromptForge">
-      <div class="pf-row">
-        <span class="pf-label">Target</span>
-        <select class="pf-profile"></select>
+      <div class="pf-tabs" role="tablist">
+        <button type="button" role="tab" data-tab="rewrite" aria-selected="true">Rewrite</button>
+        <button type="button" role="tab" data-tab="guide" aria-selected="false">Help me prompt</button>
       </div>
-      <div class="pf-autohint" hidden></div>
-      <div class="pf-row">
-        <span class="pf-label">Mode</span>
-        <div class="pf-modes">
-          <button type="button" data-mode="speed">Speed</button>
-          <button type="button" data-mode="balanced">Balanced</button>
-          <button type="button" data-mode="quality">Quality</button>
+
+      <div class="pf-panel" data-panel="rewrite">
+        <div class="pf-row">
+          <span class="pf-label">Target</span>
+          <select class="pf-profile"></select>
+        </div>
+        <div class="pf-autohint" hidden></div>
+        <div class="pf-row">
+          <span class="pf-label">Mode</span>
+          <div class="pf-modes">
+            <button type="button" data-mode="speed">Speed</button>
+            <button type="button" data-mode="balanced">Balanced</button>
+            <button type="button" data-mode="quality">Quality</button>
+          </div>
+        </div>
+        <div class="pf-out"></div>
+        <div class="pf-meta"></div>
+        <div class="pf-actions">
+          <button type="button" class="pf-primary pf-replace">Rewrite &amp; Replace</button>
+          <button type="button" class="pf-restore" disabled>Undo</button>
+          <button type="button" class="pf-close">Close</button>
         </div>
       </div>
-      <div class="pf-out"></div>
-      <div class="pf-meta"></div>
-      <div class="pf-actions">
-        <button type="button" class="pf-primary pf-replace">Rewrite &amp; Replace</button>
-        <button type="button" class="pf-restore" disabled>Undo</button>
-        <button type="button" class="pf-close">Close</button>
+
+      <div class="pf-panel" data-panel="guide" hidden>
+        <div class="pf-guide" data-show="1">
+          <p class="pf-q"></p>
+          <p class="pf-hint"></p>
+          <textarea class="pf-ans" rows="3" spellcheck="false"></textarea>
+          <div class="pf-progress"></div>
+          <div class="pf-row">
+            <button type="button" class="pf-btn-ghost pf-back">Back</button>
+            <button type="button" class="pf-primary pf-next">Next</button>
+          </div>
+        </div>
+        <div class="pf-guide-result" hidden>
+          <div class="pf-out pf-guide-out" data-show="1"></div>
+          <div class="pf-meta pf-guide-meta"></div>
+          <div class="pf-actions">
+            <button type="button" class="pf-primary pf-inject">Send to chat</button>
+            <button type="button" class="pf-btn-ghost pf-redo">Start over</button>
+            <button type="button" class="pf-close">Close</button>
+          </div>
+        </div>
       </div>
     </div>
   `;
@@ -168,6 +247,21 @@ function ensureUi() {
     replaceBtn: shadow.querySelector('.pf-replace'),
     restoreBtn: shadow.querySelector('.pf-restore'),
     closeBtn: shadow.querySelector('.pf-close'),
+    closeBtns: [...shadow.querySelectorAll('.pf-close')],
+    tabs: [...shadow.querySelectorAll('.pf-tabs button')],
+    panels: [...shadow.querySelectorAll('.pf-panel')],
+    guide: shadow.querySelector('.pf-guide'),
+    guideResult: shadow.querySelector('.pf-guide-result'),
+    guideQ: shadow.querySelector('.pf-q'),
+    guideHint: shadow.querySelector('.pf-hint'),
+    guideAns: shadow.querySelector('.pf-ans'),
+    guideProgress: shadow.querySelector('.pf-progress'),
+    guideOut: shadow.querySelector('.pf-guide-out'),
+    guideMeta: shadow.querySelector('.pf-guide-meta'),
+    guideBack: shadow.querySelector('.pf-back'),
+    guideNext: shadow.querySelector('.pf-next'),
+    guideInject: shadow.querySelector('.pf-inject'),
+    guideRedo: shadow.querySelector('.pf-redo'),
   };
 
   const auto = document.createElement('option');
@@ -206,7 +300,26 @@ function ensureUi() {
   });
   ui.replaceBtn.addEventListener('click', () => runCompile());
   ui.restoreBtn.addEventListener('click', () => restore());
-  ui.closeBtn.addEventListener('click', () => closePopover());
+  // Every close button, not just the first: the guide panel has its own, and
+  // querySelector would have bound only the rewrite panel's.
+  for (const b of shadow.querySelectorAll('.pf-close')) {
+    b.addEventListener('click', () => closePopover());
+  }
+
+  for (const t of ui.tabs) t.addEventListener('click', () => selectTab(t.dataset.tab));
+  ui.guideNext.addEventListener('click', guideNext);
+  ui.guideBack.addEventListener('click', guideBack);
+  ui.guideRedo.addEventListener('click', guideReset);
+  ui.guideInject.addEventListener('click', guideInject);
+
+  // Enter advances, Shift+Enter adds a line. Without this the flow feels like
+  // a form with no keyboard path.
+  ui.guideAns.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      guideNext();
+    }
+  });
   for (const b of ui.modeBtns) {
     b.addEventListener('click', () => {
       setMode(b.dataset.mode);
@@ -349,8 +462,9 @@ function openPopover() {
   state.original = t.adapter.read(t.el);
 
   const u = ensureUi();
-  chrome.storage.local.get(['pf_settings'], (res) => {
+  chrome.storage.local.get(['pf_settings', 'pf_apiKey'], (res) => {
     const s = res.pf_settings || {};
+    state.hasKey = Boolean(res.pf_apiKey);
     // Default to auto-detect: the user should not have to tell the tool which
     // model they are talking to when the page makes it obvious.
     u.profileSel.value = s.targetProfile || 'auto';
@@ -358,16 +472,215 @@ function openPopover() {
     syncAutoHint();
   });
 
-  u.pop.dataset.show = '1';
+  position();
+  openMorph();
+}
+
+/**
+ * Grow the panel out of the orb.
+ *
+ * The panel is first placed at the orb's exact geometry as a circle, then
+ * released to its real rect on the next frame so the browser animates between
+ * them. Without the forced reflow the browser collapses both states into one
+ * and nothing appears to move.
+ */
+function openMorph() {
+  const u = ensureUi();
+  const pop = u.pop;
+  const vp = viewport();
+  const menu = { width: pop.offsetWidth || 320, height: pop.offsetHeight || 260 };
+  const dir = menuDirection(orbPos, vp, menu);
+  const final = menuPosition(orbPos, menu, dir, vp);
+
+  pop.dataset.closing = '0';
+  pop.dataset.open = '0';
+  pop.dataset.show = '1';
+  pop.style.transformOrigin = `${dir.vertical === 'up' ? 'bottom' : 'top'} ${dir.horizontal === 'left' ? 'right' : 'left'}`;
+
+  // Start as the orb itself.
+  pop.style.transition = 'none';
+  pop.style.width = `${ORB_SIZE}px`;
+  pop.style.height = `${ORB_SIZE}px`;
+  pop.style.borderRadius = '50%';
+  pop.style.left = `${Math.round(orbPos.x)}px`;
+  pop.style.top = `${Math.round(orbPos.y)}px`;
+  pop.style.opacity = '0.6';
+
+  // Force a reflow so the starting state is committed before the transition.
+  void pop.offsetWidth;
+
+  pop.style.transition = '';
+  pop.style.width = `${menu.width}px`;
+  pop.style.height = `${menu.height}px`;
+  pop.style.borderRadius = '16px';
+  pop.style.left = `${Math.round(final.x)}px`;
+  pop.style.top = `${Math.round(final.y)}px`;
+  pop.style.opacity = '1';
+  pop.dataset.open = '1';
+
   u.out.dataset.show = '0';
   u.restoreBtn.disabled = true;
   setMeta('');
-  position();
+}
+
+/**
+ * Collapse the panel back into the orb.
+ *
+ * Geometry is animated back to the orb, and the element is hidden only after
+ * the transition finishes, so it does not vanish mid-animation.
+ */
+// ----------------------------------------------------------------------
+// Help Me Prompt
+// ----------------------------------------------------------------------
+
+/** Answers collected so far, keyed by question id. */
+const guide = { step: 0, answers: {}, compiled: '' };
+
+function selectTab(name) {
+  const u = ensureUi();
+  for (const t of u.tabs) t.setAttribute('aria-selected', t.dataset.tab === name ? 'true' : 'false');
+  for (const p of u.panels) p.hidden = p.dataset.panel !== name;
+  if (name === 'guide') renderQuestion();
+}
+
+function renderProgress() {
+  const u = ensureUi();
+  u.guideProgress.innerHTML = '';
+  QUESTIONS.forEach((_, i) => {
+    const d = document.createElement('div');
+    d.className = 'pf-dot';
+    d.dataset.on = i <= guide.step ? '1' : '0';
+    u.guideProgress.appendChild(d);
+  });
+}
+
+function renderQuestion() {
+  const u = ensureUi();
+  const q = QUESTIONS[guide.step];
+  if (!q) return;
+  u.guideQ.textContent = q.question;
+  u.guideHint.textContent = q.hint;
+  u.guideAns.value = guide.answers[q.id] || '';
+  u.guideBack.disabled = guide.step === 0;
+  u.guideNext.textContent = guide.step === QUESTIONS.length - 1 ? 'Build prompt' : 'Next';
+  u.guide.dataset.show = '1';
+  u.guideResult.hidden = true;
+  renderProgress();
+  setTimeout(() => u.guideAns.focus(), 30);
+}
+
+function guideNext() {
+  const u = ensureUi();
+  const q = QUESTIONS[guide.step];
+  const val = u.guideAns.value.trim();
+
+  if (q.required && !val) {
+    u.guideHint.textContent = 'This one is needed to build the prompt.';
+    u.guideHint.style.color = '#ffb86b';
+    return;
+  }
+  u.guideHint.style.color = '';
+  guide.answers[q.id] = val;
+
+  if (guide.step < QUESTIONS.length - 1) {
+    guide.step += 1;
+    renderQuestion();
+    return;
+  }
+
+  const r = compileFromAnswers(guide.answers);
+  if (!r.ok) {
+    u.guideHint.textContent = 'Answer the required questions first.';
+    u.guideHint.style.color = '#ffb86b';
+    return;
+  }
+  guide.compiled = r.text;
+  u.guide.dataset.show = '0';
+  u.guideResult.hidden = false;
+  u.guideOut.textContent = r.text;
+  u.guideMeta.textContent = 'Built locally from your answers. Nothing left your browser.';
+  u.guideMeta.className = 'pf-meta pf-guide-meta';
+}
+
+function guideBack() {
+  const u = ensureUi();
+  guide.answers[QUESTIONS[guide.step].id] = u.guideAns.value.trim();
+  if (guide.step > 0) {
+    guide.step -= 1;
+    renderQuestion();
+  }
+}
+
+function guideReset() {
+  guide.step = 0;
+  guide.answers = {};
+  guide.compiled = '';
+  renderQuestion();
+}
+
+/**
+ * Put the compiled prompt into the chat box.
+ *
+ * Uses the same verified write as Undo, so a failed injection is reported
+ * rather than silently doing nothing.
+ */
+function guideInject() {
+  const u = ensureUi();
+  if (!guide.compiled) return;
+  const t = resolveComposer();
+  if (!t) {
+    u.guideMeta.textContent = 'Could not find the chat box. Click into it first, then try again.';
+    u.guideMeta.className = 'pf-meta pf-guide-meta err';
+    return;
+  }
+  const ok = writeVerified(t.adapter, t.el, guide.compiled);
+  u.guideMeta.textContent = ok
+    ? 'Sent to the chat box.'
+    : 'The chat box did not accept the text. Nothing was changed.';
+  u.guideMeta.className = ok ? 'pf-meta pf-guide-meta' : 'pf-meta pf-guide-meta err';
+}
+
+/**
+ * Rough token estimate.
+ *
+ * Deliberately approximate: about four characters per token is close enough to
+ * report a direction and a percentage, and it is never presented as a billing
+ * figure. Only used when no model returned real counts.
+ *
+ * @param {string} text
+ * @returns {number}
+ */
+function estimateTokens(text) {
+  const t = (text || '').trim();
+  if (!t) return 0;
+  return Math.max(1, Math.round(t.length / 4));
 }
 
 function closePopover() {
   if (!ui) return;
-  ui.pop.dataset.show = '0';
+  const pop = ui.pop;
+  if (pop.dataset.show !== '1') return;
+
+  pop.dataset.open = '0';
+  pop.dataset.closing = '1';
+  pop.style.width = `${ORB_SIZE}px`;
+  pop.style.height = `${ORB_SIZE}px`;
+  pop.style.borderRadius = '50%';
+  pop.style.left = `${Math.round(orbPos.x)}px`;
+  pop.style.top = `${Math.round(orbPos.y)}px`;
+  pop.style.opacity = '0.6';
+
+  clearTimeout(pop._pfCloseTimer);
+  pop._pfCloseTimer = setTimeout(() => {
+    // A reopen during the animation must not be cancelled by this timer.
+    if (pop.dataset.closing !== '1') return;
+    pop.dataset.show = '0';
+    pop.dataset.closing = '0';
+    pop.style.width = '';
+    pop.style.height = '';
+    pop.style.borderRadius = '';
+    pop.style.opacity = '';
+  }, 270);
 }
 
 async function runCompile() {
@@ -388,33 +701,49 @@ async function runCompile() {
 
   const mode = u.modeBtns.find((b) => b.getAttribute('aria-pressed') === 'true')?.dataset.mode;
 
-  let res;
-  try {
-    res = await chrome.runtime.sendMessage({
-      type: 'pf:compile',
-      raw,
-      profile: resolvedProfile(),
-      mode,
-    });
-  } catch (err) {
-    res = { ok: false, error: String(err?.message || err) };
-  }
+  // Decide before calling, not after. The background returns a "safe version"
+  // when there is no key, which looked like success and meant the local engine
+  // never ran while the user still paid for a round trip.
+  const enginePref = state.settings?.engine || 'local';
+  const providerId = state.settings?.providerId || 'anthropic';
+  const hasKey = Boolean(state.hasKey);
+  const useModel = enginePref === 'model' && hasKey && providerId !== 'local';
 
-  // A model call is optional. When there is no key, or it fails, or it is
-  // switched off, compile locally: free, instant, and nothing leaves the page.
-  // Requiring a paid key to prepare a prompt for a model defeats the point.
-  const wantsLocal = state.settings?.engine === 'local';
-  const modelFailed = !res || !res.ok;
-  if (wantsLocal || modelFailed) {
+  let res;
+  if (!useModel) {
     const local = compileLocal(raw, { mode });
     res = {
       ok: true,
       text: local.text,
       engine: 'local',
-      note: wantsLocal
-        ? 'Compiled locally. No API call was made.'
-        : 'No model available, so this was compiled locally. Nothing left your browser.',
+      verified: true,
+      note:
+        enginePref === 'model'
+          ? 'No API key for the selected provider, so this was compiled locally. Nothing left your browser.'
+          : 'Compiled locally. No API call was made and nothing left your browser.',
     };
+  } else {
+    try {
+      res = await chrome.runtime.sendMessage({
+        type: 'pf:compile',
+        raw,
+        profile: resolvedProfile(),
+        mode,
+      });
+    } catch (err) {
+      res = { ok: false, error: String(err?.message || err) };
+    }
+    // A model failure must not leave the user with nothing.
+    if (!res || !res.ok) {
+      const local = compileLocal(raw, { mode });
+      res = {
+        ok: true,
+        text: local.text,
+        engine: 'local',
+        verified: true,
+        note: 'The model call failed, so this was compiled locally. Nothing left your browser.',
+      };
+    }
   }
 
   state.busy = false;
@@ -449,18 +778,22 @@ async function runCompile() {
     const why = parts.length ? parts.join('; ') : res.guardNote || 'the rewrite lost or invented content';
     setMeta(`Model rewrite rejected (${why}). Used the safe version.`, 'warn');
   } else {
-    const saved = res.tokens.before - res.tokens.after;
-    const pct = res.tokens.before ? Math.round((saved / res.tokens.before) * 100) : 0;
+    // Local results carry no token counts, and an undefined field here threw a
+    // TypeError that left the status line stuck on "Compiling...".
+    const before = res.tokens?.before ?? estimateTokens(raw);
+    const after = res.tokens?.after ?? estimateTokens(text);
+    const saved = before - after;
+    const pct = before ? Math.round((saved / before) * 100) : 0;
     const unchanged = text === raw;
     if (unchanged) {
       setMeta('Already tight, kept as is.');
     } else if (saved > 0) {
-      setMeta(`${res.tokens.before} -> ${res.tokens.after} tokens (-${pct}%)`, 'ok');
+      setMeta(`${before} -> ${after} tokens (-${pct}%). ${res.note || ''}`.trim(), 'ok');
     } else {
       // Structure costs tokens. Saying "kept as is" here would be false: the
       // text was rewritten, it just did not shrink.
       setMeta(
-        `Structured for ${res.profile}: ${res.tokens.before} -> ${res.tokens.after} tokens (+${Math.abs(pct)}%)`,
+        `Structured for ${res.profile || resolvedProfile()}: ${before} -> ${after} tokens (+${Math.abs(pct)}%). ${res.note || ''}`.trim(),
         ''
       );
     }
@@ -502,14 +835,26 @@ function resolveComposer() {
  *
  * @returns {boolean} true when the composer now holds exactly `text`
  */
+/**
+ * Compare text ignoring whitespace differences.
+ *
+ * Rich-text editors normalize what they are given: a structured multi-line
+ * prompt comes back with collapsed runs of newlines. A strict compare then
+ * reports failure for text that actually landed, which is the same lie the
+ * verification was added to prevent.
+ */
+function sameText(a, b) {
+  const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  return norm(a) === norm(b);
+}
+
 function writeVerified(adapter, el, text) {
   try {
     adapter.restore(el, text);
   } catch {
     return false;
   }
-  const landed = (adapter.read(el) || '').trim() === text.trim();
-  if (landed) return true;
+  if (sameText(adapter.read(el), text)) return true;
 
   // Second attempt: refocus first. Some editors ignore writes made while
   // unfocused or mid-transition.
@@ -519,7 +864,7 @@ function writeVerified(adapter, el, text) {
   } catch {
     return false;
   }
-  return (adapter.read(el) || '').trim() === text.trim();
+  return sameText(adapter.read(el), text);
 }
 
 function restore() {

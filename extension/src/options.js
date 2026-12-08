@@ -13,6 +13,9 @@ import { PROFILES, PROFILE_ORDER } from './compiler/profiles.js';
 const $ = (id) => document.getElementById(id);
 
 const DEFAULTS = {
+  // Local by default: free, instant, and no key. A model is an upgrade the
+  // user opts into, not a requirement.
+  engine: 'local',
   providerId: 'anthropic',
   model: '',
   targetProfile: 'claude',
@@ -48,6 +51,21 @@ function syncProviderUi() {
   $('endpointWrap').hidden = p.id !== 'local';
 }
 
+/**
+ * The provider card is only meaningful when the model engine is selected.
+ * Hiding it when local is chosen removes the main source of confusion on this
+ * page: a key field that does nothing.
+ */
+function syncEngineUi() {
+  const engine = document.querySelector('input[name="engine"]:checked')?.value || 'local';
+  $('providerCard').hidden = engine !== 'model';
+  $('test').hidden = engine !== 'model';
+}
+
+function selectedEngine() {
+  return document.querySelector('input[name="engine"]:checked')?.value || 'local';
+}
+
 async function load() {
   fillSelect($('provider'), PROVIDER_ORDER, (id) => PROVIDERS[id].label);
   fillSelect($('targetProfile'), PROFILE_ORDER, (id) => PROFILES[id].label);
@@ -62,11 +80,17 @@ async function load() {
   $('contextHint').value = s.contextHint;
   $('endpoint').value = s.endpointOverride;
   $('key').value = stored.pf_apiKey || '';
+
+  const radio = document.querySelector(`input[name="engine"][value="${s.engine}"]`);
+  if (radio) radio.checked = true;
+
   syncProviderUi();
+  syncEngineUi();
 }
 
 async function save() {
   const settings = {
+    engine: selectedEngine(),
     providerId: $('provider').value,
     model: $('model').value.trim(),
     targetProfile: $('targetProfile').value,
@@ -114,6 +138,9 @@ async function test() {
 }
 
 $('provider').addEventListener('change', syncProviderUi);
+for (const r of document.querySelectorAll('input[name="engine"]')) {
+  r.addEventListener('change', syncEngineUi);
+}
 $('save').addEventListener('click', save);
 $('test').addEventListener('click', test);
 
