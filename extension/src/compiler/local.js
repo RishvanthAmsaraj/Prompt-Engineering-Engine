@@ -182,8 +182,43 @@ export function isPlaceholder(clause) {
  * @param {string} clause
  * @returns {'constraint'|'requirement'|'context'}
  */
+/**
+ * True when a clause is narration rather than an instruction.
+ *
+ * Dictation is full of these: "I think that's what we need to do right now",
+ * "the update works", "I've noticed a little bit better quality". They contain
+ * verbs that look imperative, but the speaker is describing, not asking. Left
+ * alone they became numbered requirements in the output, which is worse than
+ * omitting them.
+ *
+ * @param {string} clause
+ * @returns {boolean}
+ */
+export function isNarration(clause) {
+  const t = (clause || '').trim();
+  if (!t) return true;
+
+  // First-person reflection openers.
+  if (/^(?:i|we)\s+(?:think|thought|feel|felt|believe|noticed|realized|said|mentioned|told|guess|suppose|mean|meant|was|were|have|had|did|do|don'?t|didn'?t|already|also|usually|used)\b/i.test(t)) {
+    return true;
+  }
+  // "I think that..." anywhere at the head.
+  if (/^i\s+(?:think|feel|believe|guess|suppose)\b/i.test(t)) return true;
+  // Past-tense observation of something that already happened.
+  if (/^(?:the|it|that|this|they|we)\s+[a-z]+\s+(?:works|worked|was|were|is|are|has|have|had)\b/i.test(t)) {
+    return true;
+  }
+  // A bare fragment is a trailing thought, not an instruction. "fix the bug"
+  // is 3 words and IS a real requirement, so the floor is 2, not 4.
+  if (t.split(/\s+/).length <= 2) return true;
+  return false;
+}
+
 export function classify(clause) {
   const text = clause || '';
+  // Narration is context even when it contains an imperative-looking verb.
+  if (isNarration(text)) return 'context';
+
   // A negation makes it a constraint regardless of the verb: "it must not
   // store passwords" is a requirement to honour, not a request.
   if (NEGATIONS.test(text)) return 'constraint';
@@ -203,6 +238,30 @@ export function classify(clause) {
 
   if (CONSTRAINT_MARKERS.has(first)) return 'constraint';
   if (IMPERATIVES.has(first)) return 'requirement';
+
+  // The copula opener must be checked before the modal test: a clause like
+  // "What I'd like to do is improve the animation so it should expand" contains
+  // "should" and was filed as a constraint, burying the primary ask.
+  // "like" is stripped as filler by prune(), so the clause often arrives as
+  // "What I would to do is improve...". The pattern must accept both forms or
+  // the primary ask never reaches this check.
+  // Matched loosely on purpose. prune() strips filler mid-clause, so the real
+  // text arrives as "What I would to do is improve..." with "like" removed and
+  // a stray "to" left behind. A tight pattern silently misses every one of
+  // these, and the primary ask ends up filed as a constraint.
+  const copula = text.match(
+    /\bwhat\s+(?:i|we)\b[^.?!]*?\b(?:do|doing)\s+is\s+([a-z']+)/i
+  );
+  if (copula) {
+    const v = copula[1].toLowerCase().replace(/[^a-z']/g, '');
+    if (IMPERATIVES.has(v) || OUTCOME_VERBS.has(v)) return 'requirement';
+  }
+  const isTo = text.match(/\bis\s+to\s+([a-z']+)/i);
+  if (isTo) {
+    const v = isTo[1].toLowerCase().replace(/[^a-z']/g, '');
+    if (IMPERATIVES.has(v) || OUTCOME_VERBS.has(v)) return 'requirement';
+  }
+
   if (/\b(must|should|need to|needs to|have to|has to)\b/i.test(text)) return 'constraint';
 
   // "I want to build X" has the verb buried. Look past the lead-in.
@@ -210,23 +269,6 @@ export function classify(clause) {
   for (let i = 0; i < Math.min(3, afterLeadIn.length); i++) {
     const w = afterLeadIn[i]?.replace(/[^a-z']/g, '');
     if (IMPERATIVES.has(w) || OUTCOME_VERBS.has(w)) return 'requirement';
-  }
-
-  // "What I would like to do is improve the animation": a very common dictation
-  // opener that buries the real verb after a copula. Without this the actual
-  // primary ask was filed as background.
-  const copula = text.match(
-    /\bwhat\s+(?:i|we)\s+(?:would\s+like|want|need|am\s+trying|are\s+trying)\s+to\s+do\s+is\s+([a-z']+)/i
-  );
-  if (copula) {
-    const v = copula[1].toLowerCase().replace(/[^a-z']/g, '');
-    if (IMPERATIVES.has(v) || OUTCOME_VERBS.has(v)) return 'requirement';
-  }
-  // "...is to <verb>" in general.
-  const isTo = text.match(/\bis\s+to\s+([a-z']+)/i);
-  if (isTo) {
-    const v = isTo[1].toLowerCase().replace(/[^a-z']/g, '');
-    if (IMPERATIVES.has(v) || OUTCOME_VERBS.has(v)) return 'requirement';
   }
 
   // Scan the whole clause for "<subject> need(s)/want(s) to <verb>". Real
@@ -261,6 +303,9 @@ export function inferRole(text) {
       best = d.role;
     }
   }
+  // Two signals minimum. One keyword match produced "You are a software
+  // engineer" on text that was not a coding request, which is an invented
+  // instruction the model then has to honour.
   return bestCount >= 2 ? best : null;
 }
 
@@ -274,9 +319,15 @@ export function inferObjective(clauses) {
   // the real one, and later imperatives are often quoted examples.
   const ordered = clauses
     .map((c) => tighten(c))
-    .filter((c) => c && !isPureFiller(c) && !isPlaceholder(c));
+    .filter((c) => c && !isPureFiller(c) && !isPlaceholder(c) && !isNarration(c));
 
-  const req = ordered.find((c) => classify(c) === 'requirement');
+  // Prefer an opening ask: the first clause is usually the primary request,
+  // while later ones are sub-items ("Number two, we need to look online").
+  const firstIsReq = ordered[0] && classify(ordered[0]) === 'requirement';
+  const req = firstIsReq
+    ? ordered[0]
+    : ordered.find((c) => classify(c) === 'requirement' && /^(?:what\s+)?(?:i|we)\b/i.test(c)) ||
+      ordered.find((c) => classify(c) === 'requirement');
   if (req) {
     // "What I would like to do is improve the animation" -> "Improve the
     // animation". Keep the tail, drop the scaffolding.
@@ -348,9 +399,13 @@ export function compileLocal(raw, opts = {}) {
   const cons = buckets.constraint;
   let ctx = buckets.context;
 
-  const role = inferRole(pruned.text || pruned);
   const objective = inferObjective(clauses);
   const outputFormat = inferOutputFormat(original);
+
+  // Infer the role from what was actually asked for, not the surrounding
+  // ramble, which drags in unrelated domains. Must come after `objective` is
+  // declared.
+  const role = inferRole([...reqs, ...cons, objective || ''].join(' '));
 
   // The objective already states this clause; repeating it as background makes
   // the reader process it twice.
@@ -384,9 +439,12 @@ export function compileLocal(raw, opts = {}) {
   if (reqs.length) {
     lines.push('# Requirements');
     reqs.forEach((r, i) => {
-      // Strip "I want to" so the line reads as a bare instruction.
-      const bare = stripLeadIn(r) || r;
-      lines.push(`${i + 1}. ${capitalize(bare)}`);
+      // Strip the scaffolding so the line reads as a bare instruction. The
+      // copula opener is handled separately because stripLeadIn does not
+      // recognise it.
+      const tail = r.match(/\b(?:do|doing)\s+is\s+(.+)$/i);
+      const bare = tail ? tail[1] : stripLeadIn(r) || r;
+      lines.push(`${i + 1}. ${capitalize(bare.trim().replace(/[.!]+$/, ''))}`);
     });
     lines.push('');
   }

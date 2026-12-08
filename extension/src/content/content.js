@@ -207,6 +207,7 @@ function ensureUi() {
         <div class="pf-actions">
           <button type="button" class="pf-primary pf-replace">Rewrite &amp; Replace</button>
           <button type="button" class="pf-restore" disabled>Undo</button>
+          <button type="button" class="pf-btn-ghost pf-copy" hidden>Copy</button>
           <button type="button" class="pf-close">Close</button>
         </div>
       </div>
@@ -227,6 +228,7 @@ function ensureUi() {
           <div class="pf-meta pf-guide-meta"></div>
           <div class="pf-actions">
             <button type="button" class="pf-primary pf-inject">Send to chat</button>
+            <button type="button" class="pf-btn-ghost pf-copy-guide">Copy</button>
             <button type="button" class="pf-btn-ghost pf-redo">Start over</button>
             <button type="button" class="pf-close">Close</button>
           </div>
@@ -262,6 +264,8 @@ function ensureUi() {
     guideNext: shadow.querySelector('.pf-next'),
     guideInject: shadow.querySelector('.pf-inject'),
     guideRedo: shadow.querySelector('.pf-redo'),
+    copyBtn: shadow.querySelector('.pf-copy'),
+    copyGuideBtn: shadow.querySelector('.pf-copy-guide'),
   };
 
   const auto = document.createElement('option');
@@ -308,6 +312,8 @@ function ensureUi() {
 
   for (const t of ui.tabs) t.addEventListener('click', () => selectTab(t.dataset.tab));
   ui.guideNext.addEventListener('click', guideNext);
+  ui.copyBtn.addEventListener('click', () => copyCompiled(state.result || '', ui.meta));
+  ui.copyGuideBtn.addEventListener('click', () => copyCompiled(guide.compiled || '', ui.guideMeta));
   ui.guideBack.addEventListener('click', guideBack);
   ui.guideRedo.addEventListener('click', guideReset);
   ui.guideInject.addEventListener('click', guideInject);
@@ -518,6 +524,10 @@ function openMorph() {
   pop.style.opacity = '1';
   pop.dataset.open = '1';
 
+  // The orb has become the panel. Leaving it visible breaks the illusion and
+  // covers whatever is underneath it.
+  u.orb.dataset.show = '0';
+
   u.out.dataset.show = '0';
   u.restoreBtn.disabled = true;
   setMeta('');
@@ -624,6 +634,47 @@ function guideReset() {
  * Uses the same verified write as Undo, so a failed injection is reported
  * rather than silently doing nothing.
  */
+/**
+ * Copy text to the clipboard.
+ *
+ * `navigator.clipboard` needs a focused document and a secure context, and it
+ * throws when either is missing. A hidden textarea plus execCommand is the
+ * fallback that still works there, so Copy never silently fails.
+ *
+ * @param {string} text
+ * @returns {Promise<boolean>}
+ */
+async function copyText(text) {
+  if (!text) return false;
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;top:-9999px;opacity:0;';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+async function copyCompiled(text, metaEl) {
+  const ok = await copyText(text);
+  if (!metaEl) return;
+  metaEl.textContent = ok
+    ? 'Copied to clipboard.'
+    : 'Could not copy automatically. Select the text and copy it manually.';
+  metaEl.className = ok ? metaEl.className.replace(/\s*err/, '') : `${metaEl.className} err`;
+}
+
 function guideInject() {
   const u = ensureUi();
   if (!guide.compiled) return;
@@ -680,6 +731,9 @@ function closePopover() {
     pop.style.height = '';
     pop.style.borderRadius = '';
     pop.style.opacity = '';
+    // The panel has become the orb again, provided there is still a composer
+    // worth compiling for.
+    if (currentTarget()) ui.orb.dataset.show = '1';
   }, 270);
 }
 
@@ -762,6 +816,8 @@ async function runCompile() {
   u.out.textContent = text;
   u.out.dataset.show = '1';
   u.restoreBtn.disabled = false;
+  // Copy only makes sense once there is a result to copy.
+  if (u.copyBtn) u.copyBtn.hidden = false;
 
   if (!res.ok) {
     setMeta(`${res.error} Showing the filler-stripped version instead.`, 'warn');
@@ -800,9 +856,12 @@ async function runCompile() {
   }
 
   // Replace in place. Same code path as restore, so undo cannot diverge.
+  // The variable in scope is `text`. An earlier edit referenced `result`,
+  // which does not exist here, so every Replace click threw a ReferenceError
+  // and the composer was never updated.
   const target = resolveComposer();
   if (!target) throw new Error('Could not find the chat box to write into.');
-  if (!writeVerified(target.adapter, target.el, result.text)) {
+  if (!writeVerified(target.adapter, target.el, text)) {
     throw new Error('The chat box did not accept the rewritten text. Nothing was changed.');
   }
   position();
