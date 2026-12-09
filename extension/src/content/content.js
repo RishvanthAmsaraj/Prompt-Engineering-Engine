@@ -24,6 +24,7 @@ import {
 import { PROFILES, PROFILE_ORDER } from '../compiler/profiles.js';
 import { compileLocal } from '../compiler/local.js';
 import { QUESTIONS, compileFromAnswers } from '../compiler/guide.js';
+import { ARCHETYPES, questionsFor, compileArchetype } from '../compiler/archetypes.js';
 
 const HOST_ID = 'promptforge-root';
 const MIN_CHARS = 12; // below this there is nothing worth a model call
@@ -118,6 +119,19 @@ function ensureUi() {
       /* Guided mode: one question at a time, with a progress row. */
       .pf-guide { display: none; }
       .pf-guide[data-show="1"] { display: block; }
+      .pf-arch { display: none; }
+      .pf-arch[data-show="1"] { display: block; }
+      .pf-qwrap { display: none; }
+      .pf-qwrap[data-show="1"] { display: block; }
+      .pf-archlist { display: grid; gap: 6px; margin-top: 4px; }
+      .pf-architem {
+        display: block; width: 100%; text-align: left; padding: 9px 11px;
+        border-radius: 10px; border: 1px solid rgba(120,150,200,.2);
+        background: rgba(0,0,0,.2); cursor: pointer; transition: border-color .14s, background .14s;
+      }
+      .pf-architem:hover { border-color: #35c9ff; background: rgba(53,201,255,.08); }
+      .pf-architem b { display: block; font-size: 13px; color: #eef2ff; }
+      .pf-architem span { display: block; font-size: 11.5px; color: #8a93a8; margin-top: 1px; }
       .pf-q { font-size: 14px; font-weight: 600; color: #eef2ff; margin: 0 0 4px; }
       .pf-hint { font-size: 11.5px; color: #8a93a8; margin: 0 0 8px; line-height: 1.45; }
       .pf-ans {
@@ -214,13 +228,20 @@ function ensureUi() {
 
       <div class="pf-panel" data-panel="guide" hidden>
         <div class="pf-guide" data-show="1">
-          <p class="pf-q"></p>
-          <p class="pf-hint"></p>
-          <textarea class="pf-ans" rows="3" spellcheck="false"></textarea>
-          <div class="pf-progress"></div>
-          <div class="pf-row">
-            <button type="button" class="pf-btn-ghost pf-back">Back</button>
-            <button type="button" class="pf-primary pf-next">Next</button>
+          <div class="pf-arch" data-show="0">
+            <p class="pf-q">What are you doing?</p>
+            <p class="pf-hint">The follow-up questions depend on this.</p>
+            <div class="pf-archlist"></div>
+          </div>
+          <div class="pf-qwrap" data-show="0">
+            <p class="pf-q"></p>
+            <p class="pf-hint"></p>
+            <textarea class="pf-ans" rows="3" spellcheck="false"></textarea>
+            <div class="pf-progress"></div>
+            <div class="pf-row">
+              <button type="button" class="pf-btn-ghost pf-back">Back</button>
+              <button type="button" class="pf-primary pf-next">Next</button>
+            </div>
           </div>
         </div>
         <div class="pf-guide-result" hidden>
@@ -253,6 +274,9 @@ function ensureUi() {
     tabs: [...shadow.querySelectorAll('.pf-tabs button')],
     panels: [...shadow.querySelectorAll('.pf-panel')],
     guide: shadow.querySelector('.pf-guide'),
+    arch: shadow.querySelector('.pf-arch'),
+    archList: shadow.querySelector('.pf-archlist'),
+    qwrap: shadow.querySelector('.pf-qwrap'),
     guideResult: shadow.querySelector('.pf-guide-result'),
     guideQ: shadow.querySelector('.pf-q'),
     guideHint: shadow.querySelector('.pf-hint'),
@@ -544,7 +568,12 @@ function openMorph() {
 // ----------------------------------------------------------------------
 
 /** Answers collected so far, keyed by question id. */
-const guide = { step: 0, answers: {}, compiled: '' };
+const guide = { step: 0, answers: {}, compiled: '', archetype: null };
+
+/** The questions for the chosen archetype, or the flat set as a fallback. */
+function currentQuestions() {
+  return guide.archetype ? questionsFor(guide.archetype) : QUESTIONS;
+}
 
 function selectTab(name) {
   const u = ensureUi();
@@ -553,10 +582,34 @@ function selectTab(name) {
   if (name === 'guide') renderQuestion();
 }
 
+function renderArchetypeList() {
+  const u = ensureUi();
+  u.archList.innerHTML = '';
+  for (const a of ARCHETYPES) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'pf-architem';
+    b.dataset.arch = a.id;
+    b.innerHTML = '';
+    const strong = document.createElement('b');
+    strong.textContent = a.label;
+    const span = document.createElement('span');
+    span.textContent = a.blurb;
+    b.append(strong, span);
+    b.addEventListener('click', () => {
+      guide.archetype = a.id;
+      guide.step = 0;
+      guide.answers = {};
+      renderQuestion();
+    });
+    u.archList.appendChild(b);
+  }
+}
+
 function renderProgress() {
   const u = ensureUi();
   u.guideProgress.innerHTML = '';
-  QUESTIONS.forEach((_, i) => {
+  currentQuestions().forEach((_, i) => {
     const d = document.createElement('div');
     d.className = 'pf-dot';
     d.dataset.on = i <= guide.step ? '1' : '0';
@@ -566,22 +619,38 @@ function renderProgress() {
 
 function renderQuestion() {
   const u = ensureUi();
-  const q = QUESTIONS[guide.step];
+  u.guide.dataset.show = '1';
+  u.guideResult.hidden = true;
+
+  // Step zero is choosing what you are doing. The follow-ups depend on it.
+  if (!guide.archetype) {
+    u.arch.dataset.show = '1';
+    u.qwrap.dataset.show = '0';
+    if (!u.archList.children.length) renderArchetypeList();
+    return;
+  }
+
+  u.arch.dataset.show = '0';
+  u.qwrap.dataset.show = '1';
+
+  const qs = currentQuestions();
+  const q = qs[guide.step];
   if (!q) return;
   u.guideQ.textContent = q.question;
   u.guideHint.textContent = q.hint;
+  u.guideHint.style.color = '';
   u.guideAns.value = guide.answers[q.id] || '';
-  u.guideBack.disabled = guide.step === 0;
-  u.guideNext.textContent = guide.step === QUESTIONS.length - 1 ? 'Build prompt' : 'Next';
-  u.guide.dataset.show = '1';
-  u.guideResult.hidden = true;
+  u.guideBack.disabled = false;
+  u.guideNext.textContent = guide.step === qs.length - 1 ? 'Build prompt' : 'Next';
   renderProgress();
   setTimeout(() => u.guideAns.focus(), 30);
 }
 
 function guideNext() {
   const u = ensureUi();
-  const q = QUESTIONS[guide.step];
+  if (!guide.archetype) return;
+  const qs = currentQuestions();
+  const q = qs[guide.step];
   const val = u.guideAns.value.trim();
 
   if (q.required && !val) {
@@ -592,13 +661,13 @@ function guideNext() {
   u.guideHint.style.color = '';
   guide.answers[q.id] = val;
 
-  if (guide.step < QUESTIONS.length - 1) {
+  if (guide.step < qs.length - 1) {
     guide.step += 1;
     renderQuestion();
     return;
   }
 
-  const r = compileFromAnswers(guide.answers, { target: resolvedProfile() });
+  const r = compileArchetype(guide.archetype, guide.answers, { target: resolvedProfile() });
   if (!r.ok) {
     u.guideHint.textContent = 'Answer the required questions first.';
     u.guideHint.style.color = '#ffb86b';
@@ -608,15 +677,24 @@ function guideNext() {
   u.guide.dataset.show = '0';
   u.guideResult.hidden = false;
   u.guideOut.textContent = r.text;
-  u.guideMeta.textContent = 'Built locally from your answers. Nothing left your browser.';
+  const label = ARCHETYPES.find((a) => a.id === guide.archetype)?.label || 'your answers';
+  u.guideMeta.textContent = `Built for ${label.toLowerCase()}, locally. Nothing left your browser.`;
   u.guideMeta.className = 'pf-meta pf-guide-meta';
 }
 
 function guideBack() {
   const u = ensureUi();
-  guide.answers[QUESTIONS[guide.step].id] = u.guideAns.value.trim();
+  if (!guide.archetype) return;
+  const qs = currentQuestions();
+  guide.answers[qs[guide.step].id] = u.guideAns.value.trim();
   if (guide.step > 0) {
     guide.step -= 1;
+    renderQuestion();
+  } else {
+    // Back from the first question returns to the archetype picker, so the
+    // user can change their mind without reopening the panel.
+    guide.archetype = null;
+    guide.answers = {};
     renderQuestion();
   }
 }
@@ -625,6 +703,7 @@ function guideReset() {
   guide.step = 0;
   guide.answers = {};
   guide.compiled = '';
+  guide.archetype = null;
   renderQuestion();
 }
 

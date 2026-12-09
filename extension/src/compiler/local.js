@@ -102,7 +102,10 @@ const DOMAINS = [
   { re: /\b(resume|cover letter|interview|internship|job|hiring)\b/i, role: 'career coach' },
   { re: /\b(essay|paper|thesis|citation|research|study)\b/i, role: 'research assistant' },
   { re: /\b(logo|brand|color|typography|layout|mockup|design)\b/i, role: 'designer' },
-  { re: /\b(budget|invest|finance|revenue|cost|pricing)\b/i, role: 'financial analyst' },
+  // Deliberately narrow. "cost" alone matched twice on a prompt about token
+  // pricing for a browser extension and produced "You are a financial analyst".
+  // A role must be unambiguous or it is worse than no role at all.
+  { re: /\b(balance sheet|portfolio|valuation|equity|dividend|ebitda|cash flow|investor|annual report)\b/i, role: 'financial analyst' },
 ];
 
 /**
@@ -214,10 +217,33 @@ export function isNarration(clause) {
   return false;
 }
 
+/**
+ * True when a clause states an opinion rather than a rule.
+ *
+ * Dictation is full of these: "I just feel like that seems redundant",
+ * "there's no reason to put in an API key", "you don't even have to pay for
+ * it". They contain negations and modals, so they were filed as constraints
+ * and the model was told to obey the user's feelings.
+ *
+ * @param {string} clause
+ * @returns {boolean}
+ */
+export function isOpinion(clause) {
+  const t = (clause || '').toLowerCase();
+  if (/\b(?:i|we)\s+(?:just\s+)?(?:feel|think|believe|guess|suppose|reckon|imagine)\b/.test(t)) return true;
+  if (/\bthere(?:'s| is| should be)\s+(?:no|not|never)\s+reason\b/.test(t)) return true;
+  if (/\b(?:that|this|it)\s+(?:just\s+)?(?:seems|feels|looks)\s+(?:redundant|wrong|weird|odd|bad|off)\b/.test(t)) return true;
+  if (/\b(?:you|we)\s+(?:don'?t|do not)\s+even\s+have\s+to\b/.test(t)) return true;
+  if (/\bhonestly\b|\bfrankly\b|\bironically\b|\bthe irony\b/.test(t)) return true;
+  return false;
+}
+
 export function classify(clause) {
   const text = clause || '';
   // Narration is context even when it contains an imperative-looking verb.
   if (isNarration(text)) return 'context';
+  // An opinion is not a rule the model should obey.
+  if (isOpinion(text)) return 'context';
 
   // A negation makes it a constraint regardless of the verb: "it must not
   // store passwords" is a requirement to honour, not a request.
@@ -228,6 +254,8 @@ export function classify(clause) {
   // capture every "need to <verb>" clause.
   const core = stripLeadIn(text);
   const coreFirst = core.toLowerCase().split(/\s+/)[0]?.replace(/[^a-z']/g, '');
+  // A requirement must lead with the action. A clause opening with a noun
+  // phrase ("Back to the old one...") is describing, not instructing.
   if (IMPERATIVES.has(coreFirst) || OUTCOME_VERBS.has(coreFirst)) return 'requirement';
   if (
     /\b(?:i|we)\s+(?:also\s+|just\s+|really\s+|kinda\s+|sorta\s+)*(?:need|needs|want|wants|gotta|have|has)\s+(?:you\s+)?(?:to\s+|it\s+to\s+)/i.test(text)
@@ -266,7 +294,9 @@ export function classify(clause) {
 
   // "I want to build X" has the verb buried. Look past the lead-in.
   const afterLeadIn = core.toLowerCase().split(/\s+/);
-  for (let i = 0; i < Math.min(3, afterLeadIn.length); i++) {
+  // Only the opening two words count. Scanning further matched a verb buried
+  // in a trailing clause and promoted the whole sentence.
+  for (let i = 0; i < Math.min(2, afterLeadIn.length); i++) {
     const w = afterLeadIn[i]?.replace(/[^a-z']/g, '');
     if (IMPERATIVES.has(w) || OUTCOME_VERBS.has(w)) return 'requirement';
   }
@@ -280,9 +310,10 @@ export function classify(clause) {
   if (m) {
     const verb = m[1].toLowerCase().replace(/[^a-z']/g, '');
     if (IMPERATIVES.has(verb) || OUTCOME_VERBS.has(verb)) return 'requirement';
-    // "we need to look online": even an unlisted verb is a request when the
-    // subject is the speaker.
-    if (/^(?:i|we)\b/i.test(text)) return 'requirement';
+    // No fallback. Previously any clause spoken in the first person became a
+    // requirement, which is how "Back to the old one, so that's something we
+    // have to fix" ended up as a numbered instruction. An unrecognised verb
+    // means we do not know what is being asked, so it stays context.
   }
   return 'context';
 }
@@ -314,31 +345,60 @@ export function inferRole(text) {
  * @param {string[]} clauses
  * @returns {string|null}
  */
+/**
+ * Choose the clause that best represents the whole request.
+ *
+ * The earlier version took the first requirement in document order, which
+ * picked "One, if they input their own LLM, we have to figure out how to
+ * minimize the cost" as the objective for a prompt whose actual ask was
+ * "improve the engine". Dictation opens with context, not with the ask.
+ *
+ * The objective is the centroid: the clause with the highest average overlap
+ * with the other actionable clauses. That is the sentence everything else
+ * hangs off, regardless of where it falls.
+ *
+ * @param {string[]} clauses
+ * @returns {string|null}
+ */
 export function inferObjective(clauses) {
-  // Prefer the first requirement in document order: the opening ask is usually
-  // the real one, and later imperatives are often quoted examples.
   const ordered = clauses
     .map((c) => tighten(c))
     .filter((c) => c && !isPureFiller(c) && !isPlaceholder(c) && !isNarration(c));
 
-  // Prefer an opening ask: the first clause is usually the primary request,
-  // while later ones are sub-items ("Number two, we need to look online").
-  const firstIsReq = ordered[0] && classify(ordered[0]) === 'requirement';
-  const req = firstIsReq
-    ? ordered[0]
-    : ordered.find((c) => classify(c) === 'requirement' && /^(?:what\s+)?(?:i|we)\b/i.test(c)) ||
-      ordered.find((c) => classify(c) === 'requirement');
-  if (req) {
-    // "What I would like to do is improve the animation" -> "Improve the
-    // animation". Keep the tail, drop the scaffolding.
-    const tail = req.match(/\bis\s+(to\s+)?(.+)$/i);
-    const cleaned = tail ? tail[2] : stripLeadIn(req) || req;
-    return capitalize(cleaned.trim().replace(/[.!]+$/, ''));
+  const actionable = ordered.filter((c) => {
+    const k = classify(c);
+    return k === 'requirement' || k === 'constraint';
+  });
+  const pool = actionable.length ? actionable : ordered;
+  if (!pool.length) return null;
+
+  // Centroid score: mean overlap with the rest of the pool.
+  let best = null;
+  let bestScore = -1;
+  for (const c of pool) {
+    let total = 0;
+    let n = 0;
+    for (const other of pool) {
+      if (other === c) continue;
+      total += relevance(c, other);
+      n++;
+    }
+    const score = n ? total / n : 0;
+    if (score > bestScore) {
+      bestScore = score;
+      best = c;
+    }
   }
 
-  // Nothing imperative: use the first substantive clause.
-  const first = ordered.find((c) => c.split(/\s+/).length >= 3);
-  return first ? capitalize(first) : null;
+  // A requirement beats a constraint when they tie: the ask, not the limit.
+  if (!best || bestScore === 0) {
+    best = pool.find((c) => classify(c) === 'requirement') || pool[0];
+  }
+
+  // Strip the scaffolding so the objective reads as the bare ask.
+  const tail = best.match(/\b(?:do|doing)\s+is\s+(.+)$/i);
+  const cleaned = tail ? tail[1] : stripLeadIn(best) || best;
+  return capitalize(cleaned.trim().replace(/[.!]+$/, ''));
 }
 
 function capitalize(s) {
@@ -525,7 +585,10 @@ export function compileLocal(raw, opts = {}) {
   // Infer the role from what was actually asked for, not the surrounding
   // ramble, which drags in unrelated domains. Must come after `objective` is
   // declared.
-  const role = inferRole([...reqs, ...cons, objective || ''].join(' '));
+  // Only the ask decides the role. Constraints are full of complaints and
+  // asides ("reduce token cost", "no API key") that have nothing to do with
+  // what the user wants built.
+  const role = inferRole([objective || '', ...reqs].join(' '));
 
   // The objective already states this clause; repeating it makes the reader
   // process it twice. Applies to both context and requirements.
