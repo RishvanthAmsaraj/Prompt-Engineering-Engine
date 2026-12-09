@@ -94,18 +94,31 @@ record('undo restores the original', restored.includes('um so like basically'), 
 // --- 4. guided mode ---
 await ev(`(() => { const sr = document.getElementById('promptforge-root').shadowRoot; sr.querySelector('.pf-tabs button[data-tab="guide"]').click(); })()`);
 await sleep(400);
-const q1 = await ev(`(() => { const sr = document.getElementById('promptforge-root').shadowRoot; return JSON.stringify({ q: sr.querySelector('.pf-q').textContent, shown: sr.querySelector('.pf-guide').dataset.show, panelHidden: sr.querySelector('.pf-panel[data-panel="rewrite"]').hidden }); })()`);
+
+// The archetype picker comes first; the follow-ups depend on it.
+const arch = await ev(`(() => { const sr = document.getElementById('promptforge-root').shadowRoot; return JSON.stringify({ items: [...sr.querySelectorAll('.pf-architem')].map(b => b.dataset.arch), archShow: sr.querySelector('.pf-arch').dataset.show, panelHidden: sr.querySelector('.pf-panel[data-panel="rewrite"]').hidden }); })()`);
+const ar = JSON.parse(arch);
+record('guide tab shows the archetype picker', ar.panelHidden === true && ar.archShow === '1', ar.items.join(', '));
+record('five archetypes are offered', ar.items.length === 5, ar.items.join(', '));
+
+await ev(`document.getElementById('promptforge-root').shadowRoot.querySelector('.pf-architem[data-arch="build"]').click()`);
+await sleep(400);
+const q1 = await ev(`(() => { const sr = document.getElementById('promptforge-root').shadowRoot; return JSON.stringify({ q: sr.querySelector('.pf-q').textContent, qShow: sr.querySelector('.pf-qwrap').dataset.show }); })()`);
 const q = JSON.parse(q1);
-record('guide tab switches panel', q.panelHidden === true && q.shown === '1', q.q);
+record('choosing an archetype starts its questions', q.qShow === '1', q.q);
 
 const answer = async (text) => {
   await ev(`(() => { const sr = document.getElementById('promptforge-root').shadowRoot; const a = sr.querySelector('.pf-ans'); a.value = ${JSON.stringify(text)}; sr.querySelector('.pf-next').click(); })()`);
   await sleep(300);
 };
+// The build archetype's question order: what, platform, behaviour, users,
+// constraints, done, name.
 await answer('a habit tracker');
+await answer('a web app in React');
 await answer('add habits\nstreak counter\nreminders');
 await answer('busy professionals on mobile');
 await answer('no social features');
+await answer('I can add a habit and see a 7 day streak');
 await answer('Streaky');
 
 const built = await ev(`(() => { const sr = document.getElementById('promptforge-root').shadowRoot; return JSON.stringify({ out: sr.querySelector('.pf-guide-out').textContent, resultShown: !sr.querySelector('.pf-guide-result').hidden }); })()`);
