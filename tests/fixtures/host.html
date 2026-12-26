@@ -16,6 +16,10 @@
         width: 100%; min-height: 76px; border: 0; outline: 0; resize: none;
         background: transparent; color: inherit; font: inherit;
       }
+      .ce {
+        width: 100%; min-height: 76px; outline: 0;
+        background: transparent; color: inherit; font: inherit;
+      }
       .row { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 8px; }
       .model { padding: 5px 10px; border-radius: 999px; background: #2a2b2c; font-size: 13px; }
       .icon { width: 34px; height: 34px; border-radius: 50%; border: 0; background: #2a2b2c; color: #e3e3e3; }
@@ -29,6 +33,13 @@
         <div class="row">
           <span class="model" data-testid="model-selector">Gemini 2.5 Pro</span>
           <button class="icon" aria-label="Voice input">&#9839;</button>
+          <button class="send" aria-label="Send message">&#8593;</button>
+        </div>
+      </div>
+      <!-- A contenteditable composer, mirroring a Quill/ProseMirror host. -->
+      <div class="oval">
+        <div id="ce" class="ce" contenteditable="true" role="textbox" aria-label="Enter a prompt">um so like I want a CSV export of the sales report</div>
+        <div class="row">
           <button class="send" aria-label="Send message">&#8593;</button>
         </div>
       </div>

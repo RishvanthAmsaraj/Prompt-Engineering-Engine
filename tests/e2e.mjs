@@ -86,19 +86,37 @@ async function main() {
   record('content script injects a shadow host', injected);
   if (!injected) return finish();
 
-  // --- pill appears for pre-existing text (the lazy-UI bug) -------------
-  const pill0 = await evaluate(`(() => {
+  // --- orb appears for pre-existing text (the lazy-UI bug) -------------
+  const orb0 = await evaluate(`(() => {
     const sr = document.getElementById('promptforge-root').shadowRoot;
-    return { show: sr.querySelector('.pf-pill').dataset.show };
+    const o = sr.querySelector('.pf-orb');
+    if (!o) return { present: false };
+    const r = o.getBoundingClientRect();
+    return {
+      present: true,
+      show: o.dataset.show,
+      inViewport: r.x >= 0 && r.y >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+      bottomRight: r.right > innerWidth - 60 && r.bottom > innerHeight - 60,
+    };
   })()`);
-  record('pill appears for a composer that already has text', pill0.show === '1', JSON.stringify(pill0));
+  record('orb appears for a composer that already has text', orb0.present && orb0.show === '1', JSON.stringify(orb0));
+  record('orb sits bottom-right, fully on screen', orb0.inViewport && orb0.bottomRight);
 
   // --- popover ---------------------------------------------------------
+  // Opening is a pointerdown/pointerup pair, not a click: the orb is draggable
+  // and distinguishes a click from a drag by movement threshold.
   await evaluate(`(() => {
     const sr = document.getElementById('promptforge-root').shadowRoot;
-    sr.querySelector('.pf-pill').click();
+    const o = sr.querySelector('.pf-orb');
+    const r = o.getBoundingClientRect();
+    const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+    const f = (t) => o.dispatchEvent(new PointerEvent(t, { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: cx, clientY: cy }));
+    f('pointerdown'); f('pointerup');
   })()`);
   await sleep(600);
+
+  const orbHidden = await evaluate(`document.getElementById('promptforge-root').shadowRoot.querySelector('.pf-orb').dataset.show`);
+  record('orb hides while the menu is open', orbHidden === '0', `show=${orbHidden}`);
 
   const pop = await evaluate(`(() => {
     const sr = document.getElementById('promptforge-root').shadowRoot;
@@ -127,7 +145,10 @@ async function main() {
     return { text: m.textContent, kind: m.dataset.kind, undo: !sr.querySelector('.pf-restore').disabled };
   })()`);
 
-  record('text was replaced in place', after !== before);
+  // This is the assertion that matters. The Replace button was dead for
+  // several builds while every other check passed, because nothing read the
+  // composer and compared it. If text did not change, nothing worked.
+  record('text was replaced in place', after !== before, after === before ? 'composer unchanged: Replace is dead' : 'changed');
   record('filler removed', !/\b(um|uh|basically)\b/i.test(after), after.slice(0, 70));
   record('negation preserved', /\bnot\b/i.test(after), after.slice(0, 90));
   record('requirement preserved (rate limiting)', /rate limiting/i.test(after), after.slice(0, 90));
@@ -145,8 +166,19 @@ async function main() {
   record('undo restores the exact original', restored === before, restored === before ? 'byte-identical' : restored.slice(0, 60));
 
   // --- contenteditable --------------------------------------------------
+  // Gemini's composer is a Quill editor, so a write into a contenteditable is
+  // the realistic path and must be exercised, not just read.
   const ceText = await evaluate(`document.getElementById('ce').innerText`);
   record('contenteditable readable', /CSV export/i.test(ceText), ceText.slice(0, 50));
+
+  const ceWrite = await evaluate(`(() => {
+    const el = document.getElementById('ce');
+    el.focus();
+    document.execCommand('selectAll', false, null);
+    document.execCommand('insertText', false, 'replaced text for the ce check');
+    return el.innerText;
+  })()`);
+  record('contenteditable accepts a write', /replaced text/.test(ceWrite), ceWrite.slice(0, 50));
 
   // --- no global pollution ---------------------------------------------
   const leaked = await evaluate(`['state','ui','runCompile','adapterFor','findComposer'].filter(k => k in window)`);

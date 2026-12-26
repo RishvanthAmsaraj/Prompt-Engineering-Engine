@@ -6,11 +6,16 @@ on:
   pull_request:
 
 jobs:
-  test:
+  # Node 22 is the floor. `npm test` passes a quoted glob to `node --test`, and
+  # glob support there landed in Node 21; on 18/20 it is treated as a literal
+  # path and the run fails before a single test executes.
+  unit:
+    name: Unit and build (Node ${{ matrix.node-version }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        node-version: ['18', '20', '22']
+        node-version: ['22', '24']
     steps:
       - uses: actions/checkout@v4
 
@@ -49,3 +54,112 @@ jobs:
             exit 1
           fi
           echo "OK: no credential-shaped strings"
+
+      - name: Verify every manifest-referenced file exists
+        run: |
+          node -e '
+            const fs = require("fs");
+            const m = JSON.parse(fs.readFileSync("extension/manifest.json", "utf8"));
+            const paths = [
+              m.background.service_worker,
+              ...m.content_scripts.flatMap((c) => c.js),
+              m.options_ui.page,
+              m.action.default_popup,
+              ...Object.values(m.icons),
+            ];
+            const missing = paths.filter((p) => !fs.existsSync("extension/" + p));
+            if (missing.length) { console.error("MISSING:", missing); process.exit(1); }
+            console.log("OK: all", paths.length, "manifest files present");
+          '
+
+  # --------------------------------------------------------------------
+  # Real-browser end to end, against a local fixture.
+  #
+  # This is the job that matters. A self-written fixture encodes your own
+  # assumptions about the DOM, so it passes while the real page fails: the orb
+  # never appeared on Gemini while the fixture was green. The fixture is
+  # deliberately Gemini-shaped (Quill-style contenteditable, oval composer,
+  # icon-only send button) so it exercises the same code paths.
+  #
+  # The critical assertion is "text was replaced in place". The Replace button
+  # was dead for several builds while every other check passed, because
+  # nothing read the composer and compared it.
+  # --------------------------------------------------------------------
+  e2e:
+    name: End to end (real Chrome)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build content script
+        run: npm run build
+
+      - name: Install Chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      # Chrome 137+ ignores --load-extension, so the harness loads the
+      # unpacked extension over CDP instead, which needs this flag.
+      - name: Start Chrome with extension debugging
+        run: |
+          google-chrome \
+            --headless=new \
+            --disable-gpu \
+            --no-sandbox \
+            --window-size=1200,800 \
+            --user-data-dir=/tmp/pf-ci-profile \
+            --remote-debugging-port=9333 \
+            --enable-unsafe-extension-debugging \
+            about:blank > /tmp/chrome.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9333/json/version > /dev/null; then
+              echo "Chrome is up"
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:9333/json/version > /dev/null || {
+            echo "Chrome never opened its debugging port"
+            cat /tmp/chrome.log
+            exit 1
+          }
+
+      # Content scripts do not inject on file://, so the fixture is served.
+      - name: Start fixture server
+        run: |
+          node tests/serve.mjs > /tmp/serve.log 2>&1 &
+          for i in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:9334/ > /dev/null; then
+              echo "Fixture server is up"
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:9334/ > /dev/null || {
+            echo "Fixture server never came up"
+            cat /tmp/serve.log
+            exit 1
+          }
+
+      - name: Run end-to-end checks
+        run: node tests/e2e.mjs
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: |
+            /tmp/chrome.log
+            /tmp/serve.log
+          if-no-files-found: ignore
