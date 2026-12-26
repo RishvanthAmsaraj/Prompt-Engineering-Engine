@@ -16,8 +16,15 @@
  * Usage: node tests/e2e.mjs
  */
 
+import { fileURLToPath } from 'node:url';
+
 const CDP = 'http://127.0.0.1:9333';
-const EXT_PATH = '/Users/rishvanthamsaraj/Projects/PromptForge/extension';
+// Resolved relative to this file so the harness works on any machine. A
+// hardcoded absolute path resolves only where it was written, which made CI
+// fail at the first assertion ("File path cannot be resolved").
+const EXT_PATH =
+  process.env.PF_EXT_PATH ||
+  fileURLToPath(new URL('../extension', import.meta.url));
 const PORT = process.env.PF_PORT || 9334;
 const HOST = `http://127.0.0.1:${PORT}/`;
 
